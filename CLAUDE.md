@@ -24,6 +24,30 @@ Start with `README.md`, then `docs/SETUP.md`, then `docs/STATUS.md` (newest sect
   git -C upstream/clvk diff 5aa061c HEAD > patches/clvk-vgpu.patch
   ```
 
+## Architecture (where the code lives)
+
+```
+D3D12 → Triton DDI + vkd3d-proton ┐   D3D9 → Windows D3D9On12 → our D3D12
+D3D10/11 → Triton DDI + DXVK ─────┤   (DXVK/vkd3d-proton run in-process inside the UMD)
+OpenGL → Zink, OpenCL → clvk ─────┼→ Mesa Venus ICD (vulkan_virtio.dll, D3DKMT backend)
+Vulkan → vulkan-1 ────────────────┘     → viogpu3d.sys (WDDM 2) → virtio-gpu → host virgl_render_server
+```
+
+- Most user-mode code is **not in this repo**: it lives in third-party trees (`mesa/`, `upstream/triton/mesa`,
+  `upstream/dxvk`, `upstream/vkd3d-proton`, `upstream/clvk`), which are only recorded here as `patches/*.patch`.
+  Those trees, `toolchain/` (WDK/SDK headers, `cl.sh`) and `out/` live in this checkout but are git-ignored.
+  Everything the build and the tests need belongs under `/workspace`; the old `/driver` tree is abandoned.
+- Every build script hardcodes `R=/workspace/driver` as the tree root, so `/workspace/driver` is a symlink to
+  `/workspace` (git-ignored; recreate it with `ln -s /workspace /workspace/driver`). The `mesa/` worktree and the
+  `build/incfix` links resolve through it too.
+- In-repo code: `src/kmd3d/viogpu/viogpu3d/` (the KMD; `common/` = virtio-gpu queues/PCI, `shared/` = UMD↔KMD
+  header and logging), `src/kmd3d-inf/` (INF + ICD manifests), `src/umd3d/` (Triton→DXVK/vkd3d-proton backend glue),
+  `src/installer/` (NSIS), `src/umd/` (guest test programs), `tools/windows/` (guest install/test/bench scripts).
+- The rest of `src/kmd3d/` is the vendored virtio-win tree; `src/kmd/` is the old phase-1 display-only driver.
+  `viogpu3d/BUILDING.md` is upstream's Visual Studio/Neptune guide and doesn't apply. Our KMD build is
+  `build/build_kmd3d.sh` (clang-cl + lld-link).
+- Releases: version entry in `CHANGELOG.md`, the README badge/benchmarks, and a `docs/STATUS.md` section.
+
 ## Building
 
 - `build/package_kmd3d.sh` builds the kernel driver and both UMDs and produces `out/vgpu3d-m1.zip`.
@@ -42,6 +66,15 @@ Start with `README.md`, then `docs/SETUP.md`, then `docs/STATUS.md` (newest sect
   After reinstalling the toolchain, **delete the meson build dirs (`out/*-build`)**: a partial
   rebuild mixing old and new objects produced a DLL that failed to load (error 1114).
 - Builds pipe through `grep`/`tail`, so check that output files really have new timestamps.
+
+## Tests
+
+- Host-side: `build/run_tests.sh` (ABI struct-layout test, clang) and `tests/abi32/check.sh` (32- vs 64-bit DWARF
+  layout of `wddm_hw.h`).
+- Guest test programs (`src/umd/*`): `build/build_tests.sh` → `out/tests64/` (64- and 32-bit), plus `gltest` from
+  `build_gl.sh`. The whole regression suite is `tools/windows/suite.ps1` (26 tests, a PASS/FAIL table, screenshots
+  of the windowed tests): copy the exes to `C:\vgpu\suite` and run it with `tools/vgpu-job.sh` (below).
+  `d3d9test` checks the composed screen inside its window, so it catches frames that render but never reach DWM.
 
 ## The UMD ↔ KMD ABI
 
@@ -62,8 +95,11 @@ Start with `README.md`, then `docs/SETUP.md`, then `docs/STATUS.md` (newest sect
   protocol) if SFTP is broken. For multi-line scripts, write a file, copy it over, and run it
   with `powershell -File`.
 - GUI and GPU tests must run in the interactive session (session 0 sees no display adapter).
-  Use the scheduled task `vgpu-run`: write `C:\vgpu\job.ps1`, start the task, wait for
-  `--- done` in `C:\vgpu\job.txt`.
+  `VGPU_SSH="<ssh args> <user>@<host>" tools/vgpu-job.sh job.ps1 [timeout] [files...]` copies the files, runs
+  the script through the scheduled task `vgpu-run` (`tools/windows/run1.ps1`, `runjob.ps1`) and prints
+  `C:\vgpu\job.txt`. Install a staged package over plain SSH with `tools/windows/install-zip.ps1`.
+- Session 0 also sees no window titles: check for the user's open apps (Fusion is often open, maximized) with a
+  screenshot, not `Get-Process` over SSH. A window behind them makes screen-pixel checks fail.
 - Installing or reinstalling the driver restarts the adapter. With builds before 1.0.26313.15979 loaded, **every app holding a GPU
   device crashes** (Explorer, DWM, Fusion). Close the user's apps first, or say so.
 - Logs:
@@ -88,8 +124,9 @@ Start with `README.md`, then `docs/SETUP.md`, then `docs/STATUS.md` (newest sect
   - DX9 comes from Windows' D3D9On12 on our D3D12; OpenCL is clvk (64-bit, `build/build_clvk.sh`, two-stage
     LLVM build) registered as OpenCLDriverName (never install the MS Compatibility Pack: Dozen <-> our D3D12
     deadlocks Vulkan). DX12 is vkd3d-proton with a CPU-waited queue gate.
-  - A nonzero `VgpuBootGuard` in the VioGpu3D service key makes DriverEntry refuse to load (Code 39,
-    0xC0000365); install.ps1 resets it.
+  - `VgpuBootGuard` (VioGpu3D service key) holds the driver's start time until 45 s of uptime. If it is still
+    set at the next boot and Windows recorded no clean shutdown after it, DriverEntry refuses to load (Code 37,
+    0xC0000001, guard = 2); install.ps1 resets it.
   - Superposition D3D11 renders darker, harder shadows than its OpenGL path. Investigated and closed as
     not a driver bug (docs/STATUS.md); don't reopen without a native-Windows reference.
   - Fullscreen tests need the app in the foreground: run `C:\vgpu\fg.ps1 -Name <process>` beside it.

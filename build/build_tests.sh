@@ -26,4 +26,18 @@ $T-gcc-posix -O2 -Wall -o $O/readbacktest.exe $R/src/umd/readbacktest/readbackte
 for T2 in x86_64 i686; do
   $T2-w64-mingw32-gcc-posix -O2 -Wall -mwindows -o $O/blttest_$T2.exe $R/src/umd/blttest/blttest.c -static -ld3d11 -ldxgi -luuid
 done
-ls -la $O/cltest.exe $O/dmltest.exe $O/vkprops.exe $O/vgpuvram.exe $O/readbacktest.exe $O/blttest_*.exe
+# regression suite (tools/windows/suite.ps1): D3D9 (D3D9On12), D3D11, D3D12 and cross-process sharing, 64- and 32-bit
+for T2 in x86_64 i686; do
+  $T2-w64-mingw32-gcc-posix -O2 -Wall -o $O/d3d9test_$T2.exe $R/src/umd/d3d9test/d3d9test.c -static -ld3d9 -lgdi32
+  $T2-w64-mingw32-gcc-posix -O2 -Wall -o $O/d3d11test_$T2.exe $R/src/umd/d3d11test/d3d11test.c -static -ld3d11 -ldxgi \
+    -ld3dcompiler -luuid
+  $T2-w64-mingw32-gcc-posix -O2 -Wall -o $O/d3d12test_$T2.exe $R/src/umd/d3d12test/d3d12test.c -static -ld3d12 -ldxgi \
+    -lgdi32 -luuid
+  $T2-w64-mingw32-gcc-posix -O2 -Wall -o $O/sharetest_$T2.exe $R/src/umd/sharetest/sharetest.c -static -ld3d11 -ldxgi \
+    -luuid
+  $T2-w64-mingw32-gcc-posix -O2 -Wall -o $O/dsbtest_$T2.exe $R/src/umd/gltest/dsbtest.c -static -lopengl32 -lgdi32
+done
+$T-gcc-posix -O2 -Wall -I$R/upstream/khronos/Vulkan-Headers/include -o $O/vkcompute.exe $R/src/umd/vkcompute/vkcompute.c \
+  $R/out/vulkan-mingw/libvulkan-1.dll.a
+ls -la $O/cltest.exe $O/dmltest.exe $O/vkprops.exe $O/vgpuvram.exe $O/readbacktest.exe $O/blttest_*.exe \
+  $O/d3d9test_*.exe $O/d3d11test_*.exe $O/d3d12test_*.exe $O/sharetest_*.exe $O/dsbtest_*.exe $O/vkcompute.exe
