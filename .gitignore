@@ -5,5 +5,7 @@
 # build output
 /out/
 /scratch/
+# the build root the scripts expect (R=/workspace/driver): a symlink to this checkout
+/driver
 *.obj
 *.o

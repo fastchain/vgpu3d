@@ -116,7 +116,7 @@ if ($SkipInstall) { Write-Host 'Package signed (install skipped).' -ForegroundCo
 
 # --- 4. install ----------------------------------------------------------------------
 Step 'Installing driver package'
-# Re-arm the kernel driver's boot-loop guard: a leftover nonzero VgpuBootGuard makes DriverEntry refuse to load (Code 39).
+# Re-arm the kernel driver's boot-loop guard: a leftover nonzero VgpuBootGuard makes DriverEntry refuse to load (Code 37).
 $svc = 'HKLM:\SYSTEM\CurrentControlSet\Services\viogpu3d'
 if (Test-Path $svc) { Set-ItemProperty $svc VgpuBootGuard 0 -Type DWord }
 # Stage first, then remove every other package of this driver: Windows keeps the highest DriverVer, so

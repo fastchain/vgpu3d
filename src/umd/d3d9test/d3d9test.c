@@ -1,13 +1,34 @@
 /*
  * d3d9test - Direct3D 9 smoke test: creates a HAL device on the default adapter, clears the back
  * buffer to a known colour, reads it back with GetRenderTargetData and checks the pixel, then
- * presents for a few seconds.  Reports the adapter description D3D9 sees.
+ * presents for a few seconds.  It ends with a second of one known colour and checks that colour on
+ * the composed screen inside the window: windowed D3D9 is a D3D9On12 blt present of a BGRX back
+ * buffer, which can render and read back correctly and still never reach DWM.  Reports the adapter
+ * description D3D9 sees.  "d3d9test <seconds>" presents longer and reports the process's handle
+ * count and reserved-only address space after the first second and at the end (a leak check).
  * SPDX-License-Identifier: MIT
  */
 #define COBJMACROS
 #include <windows.h>
 #include <d3d9.h>
 #include <stdio.h>
+#include <stdlib.h>
+
+/* Address space reserved but not committed, in MiB: leaked mapping windows stay reserved. */
+static double
+reserved_mib(void)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    SIZE_T total = 0;
+    for (const char *p = NULL; VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi);
+         p = (const char *)mbi.BaseAddress + mbi.RegionSize) {
+        if (mbi.State == MEM_RESERVE)
+            total += mbi.RegionSize;
+        if ((const char *)mbi.BaseAddress + mbi.RegionSize <= p)
+            break;
+    }
+    return total / 1048576.0;
+}
 
 static LRESULT CALLBACK
 wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -16,7 +37,7 @@ wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 }
 
 int
-main(void)
+main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     IDirect3D9 *d3d = Direct3DCreate9(D3D_SDK_VERSION);
@@ -31,8 +52,9 @@ main(void)
     WNDCLASSA wc = { 0, wndproc, 0, 0, GetModuleHandleA(NULL), NULL, LoadCursor(NULL, IDC_ARROW), NULL, NULL,
                      "d3d9test" };
     RegisterClassA(&wc);
-    HWND hwnd = CreateWindowA("d3d9test", "d3d9test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 640, 480, NULL,
-                              NULL, wc.hInstance, NULL);
+    /* topmost: the window check below reads the composed screen */
+    HWND hwnd = CreateWindowExA(WS_EX_TOPMOST, "d3d9test", "d3d9test", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100,
+                                640, 480, NULL, NULL, wc.hInstance, NULL);
 
     D3DPRESENT_PARAMETERS pp = { 0 };
     pp.Windowed = TRUE;
@@ -67,9 +89,16 @@ main(void)
         printf("[FAIL] GetRenderTargetData/LockRect 0x%08lx\n", hr);
     }
 
-    DWORD end = GetTickCount() + 3000;
+    const unsigned seconds = argc > 1 && atoi(argv[1]) > 0 ? (unsigned)atoi(argv[1]) : 3;
+    const DWORD start = GetTickCount();
+    DWORD end = start + seconds * 1000, handles0 = 0;
+    double reserved0 = 0;
     unsigned frames = 0;
     while (GetTickCount() < end) {
+        if (!handles0 && GetTickCount() - start >= 1000) {
+            GetProcessHandleCount(GetCurrentProcess(), &handles0);
+            reserved0 = reserved_mib();
+        }
         MSG msg;
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
             DispatchMessageA(&msg);
@@ -80,6 +109,36 @@ main(void)
         }
         frames++;
     }
-    printf("[PASS] presented %u frames (%.1f fps)\n", frames, frames / 3.0);
-    return ok ? 0 : 1;
+    printf("[PASS] presented %u frames (%.1f fps)\n", frames, frames / (double)seconds);
+    if (seconds > 3) {
+        DWORD handles1 = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &handles1);
+        printf("[INFO] after 1 s: %lu handles, %.1f MiB reserved; after %u s: %lu handles, %.1f MiB reserved\n",
+               handles0, reserved0, seconds, handles1, reserved_mib());
+    }
+
+    /* the window must show what was presented, not only render it */
+    end = GetTickCount() + 1000;
+    while (GetTickCount() < end) {
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+            DispatchMessageA(&msg);
+        IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(200, 40, 120), 1.0f, 0);
+        if (FAILED(IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL))) {
+            printf("[FAIL] Present\n");
+            return 1;
+        }
+    }
+    Sleep(200);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    POINT c = { rc.right / 2, rc.bottom / 2 };
+    ClientToScreen(hwnd, &c);
+    HDC screen = GetDC(NULL);
+    COLORREF wpx = GetPixel(screen, c.x, c.y);
+    ReleaseDC(NULL, screen);
+    const int shown = abs(GetRValue(wpx) - 200) <= 2 && abs(GetGValue(wpx) - 40) <= 2 && abs(GetBValue(wpx) - 120) <= 2;
+    printf("[%s] window pixel R=%u G=%u B=%u (expect 200 40 120)\n", shown ? "PASS" : "FAIL", GetRValue(wpx),
+           GetGValue(wpx), GetBValue(wpx));
+    return ok && shown ? 0 : 1;
 }
