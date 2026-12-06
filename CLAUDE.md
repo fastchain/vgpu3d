@@ -72,7 +72,7 @@ Vulkan → vulkan-1 ────────────────┘     → 
 - Host-side: `build/run_tests.sh` (ABI struct-layout test, clang) and `tests/abi32/check.sh` (32- vs 64-bit DWARF
   layout of `wddm_hw.h`).
 - Guest test programs (`src/umd/*`): `build/build_tests.sh` → `out/tests64/` (64- and 32-bit), plus `gltest` from
-  `build_gl.sh`. The whole regression suite is `tools/windows/suite.ps1` (26 tests, a PASS/FAIL table, screenshots
+  `build_gl.sh`. The whole regression suite is `tools/windows/suite.ps1` (27 tests, a PASS/FAIL table, screenshots
   of the windowed tests): copy the exes to `C:\vgpu\suite` and run it with `tools/vgpu-job.sh` (below).
   `d3d9test` checks the composed screen inside its window, so it catches frames that render but never reach DWM.
 
@@ -114,7 +114,11 @@ Vulkan → vulkan-1 ────────────────┘     → 
 - Before measuring, list the guest's environment variables:
   `^(VN_|MESA|ZINK|DXVK|GALLIUM|VGPU)`. Leftover `VN_PERF`/`VN_DEBUG` debug settings once made
   every Venus call synchronous and skewed all results.
-- Compare runs only at the **same desktop resolution**: the CPU display path scales with desktop size.
+- Compare runs only at the **same desktop resolution**: the CPU display path scales with desktop size
+  (Steel Nomad 2300 on a 4K desktop, 3084 on 1080p). Switch modes with `tools/windows/setmode.ps1`.
+- The guest display must be **awake**: Windows turns it off after 5 idle minutes and a `vgpu-run` job is not
+  input. With it asleep DWM stops composing and windowed scores jump (GravityMark D3D11 30230 vs 8165, FurMark
+  OpenGL 8771 vs 5900); exclusive fullscreen gets slower. `bench-release.ps1` wakes it before each run.
 - Benchmarks such as GravityMark cancel on any input. Ask the user not to touch the VM window.
 - Runners:
   - `tools/windows/unigine-run.ps1` (Heaven/Valley, Phoronix automation define)
@@ -135,8 +139,9 @@ Vulkan → vulkan-1 ────────────────┘     → 
   - Never kill DbgView while apps run: a dead DbgView that still owns DBWIN_BUFFER makes every
     OutputDebugString block (looks like a driver hang inside OpenAdapter/present).
   - Stuck GPU queue: `VN_VGPU_TRACE_SUBMIT=C:\vgpu\vn-trace.txt` logs every Venus submit's semaphores.
-  - 3DMark (Steam demo): the first launch shows a UAC prompt on the secure desktop (screenshots go black;
-    the user must click). The workload's vkd3d-proton log lands in `Documents\3DMark\3DMark.log`. After
+  - 3DMark (Steam demo): the first launch shows a UAC prompt on the secure desktop (screenshots fail and
+    nothing in the user session can click it). Accept it from the hypervisor: `virsh send-key <domain>
+    KEY_LEFTALT KEY_Y` once `consent.exe` is running. Start runs from the GUI, watch with `3dmark-watch.ps1`. The workload's vkd3d-proton log lands in `Documents\3DMark\3DMark.log`. After
     killing 3DMark, also kill its `javaw.exe`, or Steam keeps the game "running" and refuses to relaunch it.
   - Driver changes that touch shared (external-memory) images can crash DWM in a loop (viewer: "display not
     active"); check `Dwminit` events in the Application log right after installing.

@@ -1640,6 +1640,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 break;
             }
         case VIOGPU_RES_RELEASE_WINDOW:
+        case VIOGPU_RES_UNMAP_VIEW:
             {
                 size = sizeof(VIOGPU_RES_RELEASE_REQ);
                 if (pVioGpuEscape->DataLength < size)
@@ -1671,7 +1672,7 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                     allocation->Release();
                     return STATUS_ACCESS_DENIED;
                 }
-                status = allocation->EscapeReleaseWindow(pRelDevice);
+                status = allocation->EscapeReleaseWindow(pRelDevice, pVioGpuEscape->Type == VIOGPU_RES_UNMAP_VIEW);
                 allocation->Release();
                 break;
             }

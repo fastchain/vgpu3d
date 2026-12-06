@@ -119,6 +119,12 @@ typedef struct _VIOGPU_ADAPTERINFO
 #define VIOGPU_RES_BUSY              0x101
 #define VIOGPU_SHMEM_INFO            0x102
 #define VIOGPU_RES_RELEASE_WINDOW    0x103
+// VIOGPU_RES_RELEASE_REQ; only the calling process's user mapping is torn
+// down.  The window and the host mapping stay until the allocation is
+// destroyed, so nothing waits for the host.  A UMD sends it right before it
+// destroys a private blob: the deferred destroy then runs on a System worker
+// and finds no user view it would have to keep reserved.
+#define VIOGPU_RES_UNMAP_VIEW        0x104
 
 #define VIOGPU_CTX_INIT              0x200
 

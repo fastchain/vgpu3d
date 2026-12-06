@@ -198,7 +198,7 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     // mapped memory behind the BAR window.  The blt-present path passes NULL: it
     // reads the descriptor and must not establish a mapping of its own.
     NTSTATUS EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioGpuDevice *pMapDevice);
-    NTSTATUS EscapeReleaseWindow(VioGpuDevice *pDevice);
+    NTSTATUS EscapeReleaseWindow(VioGpuDevice *pDevice, BOOLEAN viewOnly = FALSE);
 
     VOID CreateBlob(UINT ctx_id);
     // Return TRUE if a host map/unmap command was actually issued (so

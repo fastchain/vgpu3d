@@ -14,7 +14,7 @@ No GPU passthrough, no second card, no vGPU licenses. The host keeps its desktop
 ![OpenGL](https://img.shields.io/badge/OpenGL-4.6-5586A4?logo=opengl&logoColor=white)
 ![OpenCL](https://img.shields.io/badge/OpenCL-3.0-ED1C24)
 ![32-bit too](https://img.shields.io/badge/apps-64%20%2B%2032--bit-informational)
-![Release](https://img.shields.io/badge/release-1.0.26313.18562-brightgreen)
+![Release](https://img.shields.io/badge/release-1.0.26340.12530-brightgreen)
 ![Status](https://img.shields.io/badge/status-working%20prototype-yellow)
 
 </div>
@@ -103,13 +103,13 @@ Host: NVIDIA **RTX 4090**, Linux, QEMU 11.1. Guest: Windows 11 Pro, 12 vCPUs. Wi
 | | OpenGL | 12684 (~76 fps) |
 | | Direct3D 11 | 11516 (~69 fps) |
 | **GravityMark 1.89**, 3840×2160 exclusive fullscreen | D3D12 / Vulkan / OpenGL / D3D11 | 12587 / 5539 / 5295 / 4767 (75 / 33 / 32 / 29 fps) |
-| **3DMark Steel Nomad** (demo), 4K offscreen | Direct3D 12 | **2969** (~29.7 fps) |
-| **3DMark Solar Bay** (demo), ray tracing, 1440p offscreen | Vulkan | **6558** (24.9 fps) |
+| **3DMark Steel Nomad** (demo), 4K offscreen | Direct3D 12 | **3084** (~30.8 fps) on a 1080p desktop; 2291–2390 on a 4K desktop |
+| **3DMark Solar Bay** (demo), ray tracing, 1440p offscreen | Vulkan | **9085** (34.6 fps) |
 | **Unigine Superposition 1.1**, 1080p | Direct3D 11 / OpenGL | 69.8 / 56.4 fps |
 | **Unigine Heaven 4.0** (5K desktop) | Direct3D 11 / OpenGL | 82–88 / 67.4 fps |
 | **Unigine Heaven 4.0**, exclusive fullscreen | Direct3D 11, 3840×2160 / 1920×1080 | 72.0 / 187.2 fps |
 | **Unigine Valley 1.0** (5K desktop) | OpenGL | 67.0 fps |
-| **FurMark 2**, 1080p preset | Vulkan / OpenGL | 7882 (130.9 fps) / 7258 |
+| **FurMark 2**, 1080p preset | Vulkan / OpenGL | 6772–7072 (~115 fps) / 5607–6321 (~100 fps) |
 | **PassMark 11.1** 3D | DX9 / DX10 / DX11 / DX12 | 37 / 198 / 54 / 27 |
 | **Autodesk Fusion**, 2.5M triangles, 2560×1080 | Direct3D 11 | **66–69 fps** |
 | **clpeak** (OpenCL via clvk) | OpenCL 3.0 | 62–68 TFLOPS fp32, up to 67 TFLOPS fp16, ~600–690 GB/s global memory |
@@ -125,6 +125,12 @@ Host: NVIDIA **RTX 4090**, Linux, QEMU 11.1. Guest: Windows 11 Pro, 12 vCPUs. Wi
 
 > Every frame crosses the VM boundary and goes through D3D/GL → Vulkan translation, so light scenes
 > are CPU-bound and higher desktop resolutions cost more. Heavy GPU scenes scale with the host card.
+>
+> **How to read the table.** The 3DMark and FurMark rows were measured on 1.0.26340.12530 with the guest display
+> awake (3840×2160 desktop unless noted). The other rows are from the November releases and were not taken under
+> controlled display conditions: when Windows has turned the guest display off (after 5 idle minutes), windowed
+> apps score far higher (GravityMark Direct3D 11: 8165 with the display on, 30230 with it asleep), so compare
+> your own runs only at the same desktop resolution and display state.
 
 ---
 
