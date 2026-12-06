@@ -134,35 +134,67 @@ static VOID VioGpuReadDriverParameters(_In_ PUNICODE_STRING pRegistryPath)
 }
 
 
-/* vgpu: boot-loop guard for development.  DriverEntry sets VgpuBootGuard=1 in the service key; a
- * system thread clears it once the adapter has been up for VGPU_GUARD_OK_SECONDS.  If the value is
- * still 1 at the next DriverEntry, the previous run never got there (bugcheck / hang): refuse to load
- * (value becomes 2) so Windows falls back to the basic display driver instead of crash-looping.
+/* vgpu: boot-loop guard for development.  DriverEntry stores its start time (REG_QWORD, UTC FILETIME) as
+ * VgpuBootGuard in the service key; a system thread clears it to 0 once the adapter has been up for
+ * VGPU_GUARD_OK_SECONDS.  A nonzero value at the next DriverEntry means the previous run never got there.
+ * If Windows recorded a clean shutdown after that start (Control\Windows ShutdownTime, not written on a
+ * bugcheck or reset), it was only a quick restart (Windows Update restarts twice in a row) and the driver
+ * loads.  Otherwise the previous run crashed or hung: refuse to load (value becomes 2) so Windows falls back
+ * to the basic display driver instead of crash-looping.  Values 1/2 from older builds count as not clean.
  * Re-arm with: reg add HKLM\SYSTEM\CurrentControlSet\Services\VioGpu3D /v VgpuBootGuard /t REG_DWORD /d 0 /f */
 #define VGPU_GUARD_OK_SECONDS 45
+#define VGPU_GUARD_REFUSED 2
 static WCHAR g_GuardKey[256];
 
-static ULONG VgpuGuardRead(void)
+/* An 8-byte (REG_QWORD / REG_BINARY) or 4-byte (REG_DWORD) registry value; 0 if missing. */
+static ULONG64 VgpuRegReadU64(PCWSTR keyPath, PCWSTR valueName)
 {
-    ULONG v = 0, def = 0;
-    RTL_QUERY_REGISTRY_TABLE q[2];
-    RtlZeroMemory(q, sizeof(q));
-    q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
-    q[0].Name = (PWSTR)L"VgpuBootGuard";
-    q[0].EntryContext = &v;
-    q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
-    q[0].DefaultData = &def;
-    q[0].DefaultLength = sizeof(def);
-    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, g_GuardKey, q, NULL, NULL)))
+    UNICODE_STRING k, v;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h;
+    ULONG64 r = 0;
+    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG64)];
+    PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
+    ULONG len;
+    RtlInitUnicodeString(&k, keyPath);
+    RtlInitUnicodeString(&v, valueName);
+    InitializeObjectAttributes(&oa, &k, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_QUERY_VALUE, &oa)))
     {
         return 0;
     }
-    return v;
+    if (NT_SUCCESS(ZwQueryValueKey(h, &v, KeyValuePartialInformation, info, sizeof(buf), &len)))
+    {
+        if (info->DataLength >= sizeof(ULONG64) && (info->Type == REG_QWORD || info->Type == REG_BINARY))
+        {
+            RtlCopyMemory(&r, info->Data, sizeof(ULONG64));
+        }
+        else if (info->DataLength >= sizeof(ULONG) && info->Type == REG_DWORD)
+        {
+            r = *(ULONG *)info->Data;
+        }
+    }
+    ZwClose(h);
+    return r;
 }
 
-static void VgpuGuardWrite(ULONG v)
+/* Flushed to disk: a crash or restart seconds after the write must not lose it (the boot test lost
+ * unflushed writes made just before both). */
+static void VgpuGuardWrite(ULONG64 v)
 {
-    RtlWriteRegistryValue(RTL_REGISTRY_ABSOLUTE, g_GuardKey, L"VgpuBootGuard", REG_DWORD, &v, sizeof(v));
+    UNICODE_STRING k, n;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE h;
+    RtlInitUnicodeString(&k, g_GuardKey);
+    RtlInitUnicodeString(&n, L"VgpuBootGuard");
+    InitializeObjectAttributes(&oa, &k, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if (!NT_SUCCESS(ZwOpenKey(&h, KEY_SET_VALUE, &oa)))
+    {
+        return;
+    }
+    ZwSetValueKey(h, &n, 0, REG_QWORD, &v, sizeof(v));
+    ZwFlushKey(h);
+    ZwClose(h);
 }
 
 static KEVENT g_GuardStop;
@@ -226,15 +258,27 @@ extern "C" NTSTATUS DriverEntry(_In_ DRIVER_OBJECT *pDriverObject, _In_ UNICODE_
     {
         RtlCopyMemory(g_GuardKey, pRegistryPath->Buffer, pRegistryPath->Length);
         g_GuardKey[pRegistryPath->Length / sizeof(WCHAR)] = 0;
-        ULONG guard = VgpuGuardRead();
+        ULONG64 guard = VgpuRegReadU64(g_GuardKey, L"VgpuBootGuard");
         if (guard != 0)
         {
-            VgpuGuardWrite(2);
-            DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
-                       "vgpu: previous start never became stable (VgpuBootGuard=%lu): refusing to load\n", guard);
-            return STATUS_UNSUCCESSFUL;
+            ULONG64 shutdown =
+                VgpuRegReadU64(L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Windows", L"ShutdownTime");
+            if (guard > VGPU_GUARD_REFUSED && shutdown > guard)
+            {
+                DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                           "vgpu: previous start ended in a clean shutdown before it became stable: loading\n");
+            }
+            else
+            {
+                VgpuGuardWrite(VGPU_GUARD_REFUSED);
+                DbgPrintEx(DPFLTR_IHVVIDEO_ID, DPFLTR_ERROR_LEVEL,
+                           "vgpu: previous start never became stable (VgpuBootGuard=%I64u): refusing to load\n", guard);
+                return STATUS_UNSUCCESSFUL;
+            }
         }
-        VgpuGuardWrite(1);
+        LARGE_INTEGER now;
+        KeQuerySystemTime(&now);
+        VgpuGuardWrite((ULONG64)now.QuadPart);
     }
     WPP_INIT_TRACING(pDriverObject, pRegistryPath)
     g_pDriverObject = pDriverObject;

@@ -881,3 +881,23 @@ Benchmark scripts: tools/fusion-bench/bench.sh load|check|orbit (MCP tunnelled o
 - Regression: suite unchanged; Steel Nomad on the 4K desktop 1792 / 2027 with DXR vs 1937 / 1941 before (noise).
   3DMark's "DXR compatibility detection timed out" at startup predates this (seen since 14:53).
 
+
+### Boot guard: no refusal after a clean quick restart (2026-11-13)
+- Symptom: after Windows Update restarted the VM twice in a row (the second restart 44 s after boot) the KMD
+  refused to load on every following boot (Code 37, 0xC0000001, VgpuBootGuard=2), so the desktop fell back to
+  Microsoft Basic Display. No crash was involved: the guard was set at DriverEntry and only cleared after 45 s of
+  uptime or on unload, and display drivers are not unloaded at shutdown.
+- A DxgkDdiSetPowerState shutdown hook did not help: in the boot test the guard still read 1 after a clean
+  `shutdown /r` 35 s after boot (either not called for the restart or the write was lost; writes made just
+  before a restart or crash were lost in the same test).
+- Fix (driver.cpp): VgpuBootGuard now holds the start time (REG_QWORD, UTC FILETIME), written with ZwFlushKey.
+  At the next DriverEntry a nonzero guard is accepted when Windows' own clean-shutdown time
+  (HKLM\SYSTEM\CurrentControlSet\Control\Windows\ShutdownTime, not written on a bugcheck or reset) is later
+  than that start; otherwise the driver refuses to load as before. Old values 1/2 count as not clean; the
+  45 s clear, the unload clear and install.ps1's reset are unchanged.
+- Boot test in the VM (startup task, files flushed before each restart/crash): clean restarts at 32 s and 31 s
+  after boot -> driver loads both times; NotMyFault crash 32 s after boot -> next boot refuses (Code 37,
+  guard 2); re-arm -> OK; the 45 s clear still writes 0.
+- Open: DWM crashes once whenever the adapter (re)starts under it (basic display -> vgpu, driver install):
+  dxvk_d3d11.dll+0xf6d18 in DxvkImage::assignStorageWithUsage (twice), vulkan_virtio.dll+0x267c66 (once).
+
