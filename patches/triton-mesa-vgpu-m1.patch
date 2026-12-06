@@ -1331,7 +1331,7 @@ index 2a23e5b..dd37234 100644
          ID3D12Resource_Release(r->pCompanion);
          r->pCompanion = NULL;
 diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
-index e2da5c4..9198566 100644
+index e2da5c4..8538e12 100644
 --- a/src/virtio/virtio-gpu/wddm_hw.h
 +++ b/src/virtio/virtio-gpu/wddm_hw.h
 @@ -45,12 +45,12 @@ typedef ULONGLONG VIOGPU_UM_PTR;    // user-mode VA, zero-extended
@@ -1358,7 +1358,20 @@ index e2da5c4..9198566 100644
  {
      return (HANDLE)(ULONG_PTR)v;
  }
-@@ -154,6 +154,23 @@ typedef struct _VIOGPU_ADAPTERINFO
+@@ -119,6 +119,12 @@ typedef struct _VIOGPU_ADAPTERINFO
+ #define VIOGPU_RES_BUSY              0x101
+ #define VIOGPU_SHMEM_INFO            0x102
+ #define VIOGPU_RES_RELEASE_WINDOW    0x103
++// VIOGPU_RES_RELEASE_REQ; only the calling process's user mapping is torn
++// down.  The window and the host mapping stay until the allocation is
++// destroyed, so nothing waits for the host.  A UMD sends it right before it
++// destroys a private blob: the deferred destroy then runs on a System worker
++// and finds no user view it would have to keep reserved.
++#define VIOGPU_RES_UNMAP_VIEW        0x104
+ 
+ #define VIOGPU_CTX_INIT              0x200
+ 
+@@ -154,6 +160,23 @@ typedef struct _VIOGPU_ADAPTERINFO
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
  
@@ -1382,7 +1395,7 @@ index e2da5c4..9198566 100644
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
  {
-@@ -311,6 +328,35 @@ typedef struct _VIOGPU_GATE_ARM_REQ
+@@ -311,6 +334,35 @@ typedef struct _VIOGPU_GATE_ARM_REQ
  #pragma pack()
  
  #pragma pack(1)
@@ -1418,7 +1431,7 @@ index e2da5c4..9198566 100644
  typedef struct _VIOGPU_ESCAPE
  {
      USHORT Type;
-@@ -334,6 +380,10 @@ typedef struct _VIOGPU_ESCAPE
+@@ -334,6 +386,10 @@ typedef struct _VIOGPU_ESCAPE
          VIOGPU_PRESENT_FENCE_REQ PresentFence;
  
          VIOGPU_GATE_ARM_REQ GateArm;
@@ -1429,7 +1442,7 @@ index e2da5c4..9198566 100644
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
-@@ -443,6 +493,14 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
+@@ -443,6 +499,14 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
  } VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS;
  #pragma pack()
  
@@ -1444,7 +1457,7 @@ index e2da5c4..9198566 100644
  #define VIOGPU_RESOURCE_TYPE_3D     0
  #define VIOGPU_RESOURCE_TYPE_BLOB   1
  #define VIOGPU_RESOURCE_TYPE_IMPORT 2
-@@ -482,7 +540,7 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
+@@ -482,7 +546,7 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
  // blob_id) is unique among live shared textures -- the pending blob is
  // staged per transport context under a per-context-monotonic blob_id.
  // Bit 62 namespaces these away from KMD-minted EX cookies (bit 63).
@@ -1453,7 +1466,7 @@ index e2da5c4..9198566 100644
  {
      return (1ULL << 62) | ((ULONGLONG)create_ctx_id << 44) | (blob_id & ((1ULL << 44) - 1));
  }
-@@ -520,11 +578,26 @@ struct _VIOGPU_BLIT_PRESENT
+@@ -520,11 +584,26 @@ struct _VIOGPU_BLIT_PRESENT
  #define VIOGPU_CMD_GATE               0x9 // Hold DMA completion until the VIOGPU_ARM_GATE
                                            // token (ULONGLONG body) fires -- KMD-internal,
                                            // never reaches virtio
@@ -2287,7 +2300,7 @@ index dbee43f..f69d4ea 100644
  vn_renderer_destroy(struct vn_renderer *renderer,
                      const VkAllocationCallbacks *alloc)
 diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
-index 0acb349..788bd87 100644
+index 0acb349..2efa3c4 100644
 --- a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 +++ b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 @@ -2,6 +2,7 @@
@@ -3118,20 +3131,23 @@ index 0acb349..788bd87 100644
        NTSTATUS status =
           virtgpu_ioctl_lock(gpu, bo->alloc, &bo->base.mmap_ptr);
        if (!NT_SUCCESS(status)) {
-@@ -1801,6 +2249,28 @@ virtgpu_bo_export_handle(struct vn_renderer *renderer,
+@@ -1801,6 +2249,31 @@ virtgpu_bo_export_handle(struct vn_renderer *renderer,
        return NULL /* TODO */;
  }
  
 +/* Private blobs have no importers to retain this view. Retire it while
 + * still in the mapping process: a later VidMm destruction on a System
 + * worker must conservatively reserve any surviving user view for device
-+ * loss recovery. A failed escape leaves cleanup to that destructor. */
++ * loss recovery. A failed escape leaves cleanup to that destructor.
++ * VIOGPU_RES_UNMAP_VIEW drops the view only; RES_RELEASE_WINDOW would also
++ * wait for the host to unmap the blob, once per destroy on the app's thread
++ * (GravityMark OpenGL -6.5 %). */
 +static void
 +virtgpu_release_private_window(struct virtgpu *gpu, D3DKMT_HANDLE alloc,
 +                               uint64_t cookie)
 +{
 +   VIOGPU_ESCAPE esc = {
-+      .Type = VIOGPU_RES_RELEASE_WINDOW,
++      .Type = VIOGPU_RES_UNMAP_VIEW,
 +      .DataLength = sizeof(esc.ResRelease),
 +      .ResRelease = {
 +         .ResHandle = alloc,
@@ -3147,7 +3163,7 @@ index 0acb349..788bd87 100644
  static bool
  virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
  {
-@@ -1817,9 +2287,12 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+@@ -1817,9 +2290,12 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
        return false;
     }
  
@@ -3162,7 +3178,7 @@ index 0acb349..788bd87 100644
     }
  
     /* Set alloc and res to 0 to indicate that the bo is invalid. Must be set
-@@ -1981,8 +2454,13 @@ virtgpu_shmem_destroy_now(struct vn_renderer *renderer,
+@@ -1981,8 +2457,13 @@ virtgpu_shmem_destroy_now(struct vn_renderer *renderer,
     struct virtgpu *gpu = (struct virtgpu *)renderer;
     struct virtgpu_shmem *shmem = (struct virtgpu_shmem *)_shmem;
  
@@ -3178,7 +3194,7 @@ index 0acb349..788bd87 100644
     virtgpu_ioctl_resource_destroy_blob(gpu, shmem->alloc, shmem->kmt,
                                         shmem->h);
  }
-@@ -2015,14 +2493,19 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
+@@ -2015,14 +2496,19 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
     HANDLE h = NULL; /* This is a device allocation */
     D3DKMT_HANDLE alloc, kmt;
  
@@ -3202,7 +3218,7 @@ index 0acb349..788bd87 100644
     if (!NT_SUCCESS(status)) {
        virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt, h);
        vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
-@@ -2039,7 +2522,11 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
+@@ -2039,7 +2525,11 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
           .mmap_ptr = ptr,
        },
        .alloc = alloc,
@@ -3214,7 +3230,7 @@ index 0acb349..788bd87 100644
  
     if (gpu->ddicb != NULL) {
        shmem->h = h;
-@@ -2108,6 +2595,18 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
+@@ -2108,6 +2598,18 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
     assert(capset->supports_multiple_timelines);
     info->max_timeline_count = gpu->max_timeline_count;
  
@@ -3233,7 +3249,7 @@ index 0acb349..788bd87 100644
     /* Use guest blob allocations from dedicated heap (Host visible memory) */
     //if (gpu->bo_blob_mem == VIOGPU_BLOB_MEM_HOST3D && capset->use_guest_vram)
     //   info->has_guest_vram = true;
-@@ -2167,9 +2666,16 @@ virtgpu_destroy(struct vn_renderer *renderer,
+@@ -2167,9 +2669,16 @@ virtgpu_destroy(struct vn_renderer *renderer,
     struct virtgpu *gpu = (struct virtgpu *)renderer;
  
     vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
@@ -3250,7 +3266,7 @@ index 0acb349..788bd87 100644
     if (gpu->d3dkmt.device)
        virtgpu_ioctl_destroy_device(gpu);
     if (gpu->d3dkmt.adapter)
-@@ -2179,6 +2685,7 @@ virtgpu_destroy(struct vn_renderer *renderer,
+@@ -2179,6 +2688,7 @@ virtgpu_destroy(struct vn_renderer *renderer,
  
     mtx_destroy(&gpu->win32_handle_import_mutex);
     mtx_destroy(&gpu->ctx.lock);
@@ -3258,7 +3274,7 @@ index 0acb349..788bd87 100644
  
     util_sparse_array_finish(&gpu->shmem_array);
     util_sparse_array_finish(&gpu->bo_array);
-@@ -2199,6 +2706,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+@@ -2199,6 +2709,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
     mtx_init(&gpu->win32_handle_import_mutex, mtx_plain);
  
     mtx_init(&gpu->ctx.lock, mtx_plain);
@@ -3266,7 +3282,7 @@ index 0acb349..788bd87 100644
  
     VkResult result = virtgpu_open(gpu, info);
     if (result == VK_SUCCESS)
-@@ -2220,6 +2728,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+@@ -2220,6 +2731,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
     gpu->base.ops.destroy = virtgpu_destroy;
     gpu->base.ops.submit = virtgpu_submit;
     gpu->base.ops.wait = virtgpu_wait;
@@ -3274,7 +3290,7 @@ index 0acb349..788bd87 100644
  
     gpu->base.shmem_ops.create = virtgpu_shmem_create;
     gpu->base.shmem_ops.destroy = virtgpu_shmem_destroy;
-@@ -2274,3 +2783,50 @@ vn_renderer_create_virtgpu_win32(struct vn_instance *instance,
+@@ -2274,3 +2786,50 @@ vn_renderer_create_virtgpu_win32(struct vn_instance *instance,
  
     return VK_SUCCESS;
  }

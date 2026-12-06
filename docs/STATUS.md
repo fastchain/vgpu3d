@@ -924,3 +924,59 @@ Benchmark scripts: tools/fusion-bench/bench.sh load|check|orbit (MCP tunnelled o
   four bitness pairs). D3D9 window: correct with the new path, black with `VGPU_BLT12=0`, both bitnesses. 120 s
   D3D9 runs: handles 277 -> 279 (64-bit) and 297 -> 297 (32-bit), reserved address space flat. SiglusEngine itself
   was not available.
+
+### Release candidates 1.0.26340.7048 and .12530: test and benchmark round (2026-12-06)
+- Build: `package_kmd3d.sh release` + `build_installer.sh` from a clean toolchain and clean meson dirs; silent
+  install exit 0, adapter OK, no DWM errors. Suite (`tools/windows/suite.ps1`) 26 of 26 after a reboot. Run right
+  after the silent install over the debug build, without a reboot, the four d3d9test runs failed: their windows
+  never appeared on screen (not diagnosed; the same install-then-test sequence passed with the debug package).
+- Boot guard (`tools/windows/guardtest.ps1`): clean restart 24 s after boot with the guard still set -> the
+  driver loads at the next boot (adapter OK).
+- Benchmarks, 3840x2160 desktop, mid-run screenshot checked for each (`tools/windows/bench-release.ps1`):
+  GravityMark 1080p window D3D12 28729 / 28540, Vulkan 17982 / 18061, OpenGL 13824 / 13841, D3D11 9247 / 9062;
+  3840x2160 fullscreen 13297 / 5945 / 5264 / 4259. FurMark 2 Vulkan 7234, OpenGL 6205. Superposition 1080p
+  D3D11 64.9, OpenGL 74.2 fps. Heaven window D3D11 70.8, OpenGL 60.5; fullscreen D3D11 3840x2160 65.6,
+  1920x1080 72.8. Valley OpenGL 90.2. PassMark DX9 / 10 / 11 / 12: 35 / 261 / 62 / 30. clpeak 718-726 GB/s,
+  fp32 68-71 TFLOPS (a first run straight after PassMark gave half of that).
+- Same day on 1.0.26313.18562 (reinstalled, rebooted): GravityMark D3D11 8753 / 8436, fullscreen 4117, OpenGL
+  14791; Heaven fullscreen 72.8 / 65.8; FurMark Vulkan 6871; Superposition D3D11 60.8; clpeak the same. So the
+  lower-than-README D3D11 and Heaven fullscreen numbers are today's environment, not this build.
+- Regression found in 7048: GravityMark OpenGL -6.5 %. Bisected with one DLL: the release package with a Venus
+  built from the commit before the PR #1 rework scores 14680 / 14586; with the rework 13754 / 13641. Cause:
+  `RES_RELEASE_WINDOW` on every private blob / shmem destroy waits for the host to unmap the blob
+  (ResourceUnmapBlobSync) on the app's thread.
+- Why the leak exists at all: since 1.0.26313.15979 `~VioGpuAllocation` keeps a user view reserved when it runs
+  in the System process (adapter stop). VidMm's ordinary deferred destroys run on System workers too, so every
+  freed mapped blob left its range reserved. Fix (1.0.26340.12530): new escape `VIOGPU_RES_UNMAP_VIEW` (0x104,
+  same request struct) drops only the caller's user mapping; the window and the host mapping go with the
+  allocation as before, nothing waits. Venus sends it before destroying a private blob or shmem.
+- New test `src/umd/vkmapleak` (in the suite): 400 x allocate / map / write / free of 4 MiB. 1.0.26313.18562:
+  reserved address space +1604 MiB and 1600 handles leaked; 12530: -0.5 MiB, handles flat.
+- 12530: suite 27 of 27; GravityMark OpenGL 14612 / 14632 (regression gone); FurMark OpenGL 5880, Vulkan 7113.
+- 3DMark (12530): Steel Nomad 2378 / 2390, Solar Bay 9085 (34.55 fps; sections 34.51 / 34.60 / 34.46). Steel
+  Nomad on 1.0.26313.18562 the same hour: 2379 / 2388, so the gap to November's 2969 is the environment.
+  The first launch's UAC prompt sits on the secure desktop; accepted with
+  `virsh send-key <domain> KEY_LEFTALT KEY_Y` (`virsh screenshot` has no surface with this display setup).
+  Runs are started from the GUI and watched by `tools/windows/3dmark-watch.ps1`.
+- Not run: Fusion. PassMark's EXPORTTEXT failed; its scores were read from its window. PassMark needs the
+  foreground left alone: fg.ps1 raising its main window made the DX11 test fail with "lost focus". FurMark
+  OpenGL was not A/B tested against the old release (7258 in November).
+- "Degradation" against the README, investigated the same day (nothing in the driver):
+  - Steel Nomad follows the desktop resolution: 2291 on the 3840x2160 desktop, 3084 right after switching to
+    1920x1080 (`tools/windows/setmode.ps1`), same boot and driver. The README's 2969 was a 1080p-desktop run;
+    November's 4K-desktop runs gave 1792-2027.
+  - The guest display state decides windowed scores. Windows turns the display off after 5 idle minutes; a job
+    run through the scheduled task is not input. Forced with SC_MONITORPOWER (4K desktop, 12530): FurMark OpenGL
+    8771 asleep / 5607-6321 awake, Vulkan 7950 / 6772-7072; GravityMark D3D11 window 30230 (181 fps) asleep /
+    8165 (48.9 fps) awake. Exclusive fullscreen goes the other way: Heaven D3D11 1920x1080 28.7 fps asleep.
+    So composing and showing the desktop is what limits windowed D3D11 (render alone: 181 fps): the next
+    performance target.
+  - Ruled out for FurMark: desktop resolution (6133 at 1080p, 6134 at 4K), 3DMark or Steam running, a fresh
+    boot, CPU: during the run no vCPU is above 50 % and the host cores are mostly idle (vCPUs unpinned on P and
+    E cores). A SPICE viewer was connected throughout; its effect was not tested.
+  - Consequence: the display state was not controlled in this round's table above (and probably not in
+    November's README table), so windowed numbers there are not comparable with each other. The back-to-back
+    A/B pairs (OpenGL regression bisect) are consistent but their display state was not recorded.
+    `bench-release.ps1` now wakes the display before every run. The README keeps the old rows with a note and
+    has new Steel Nomad, Solar Bay and FurMark numbers (display awake). Re-measuring the whole table at a fixed
+    state is open.

@@ -1773,7 +1773,7 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
 // ShmemAlloc -- the control queue is FIFO, so a later blob MAP_BLOB'd into
 // the recycled window reaches the host after this one's unmap.  The next
 // EscapeResourceInfo re-places the blob and builds a fresh mapping.
-NTSTATUS VioGpuAllocation::EscapeReleaseWindow(VioGpuDevice *pDevice)
+NTSTATUS VioGpuAllocation::EscapeReleaseWindow(VioGpuDevice *pDevice, BOOLEAN viewOnly)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s res_id=%d\n", __FUNCTION__, m_Id));
@@ -1791,12 +1791,35 @@ NTSTATUS VioGpuAllocation::EscapeReleaseWindow(VioGpuDevice *pDevice)
         return STATUS_SUCCESS;
     }
 
+    PEPROCESS self = PsGetCurrentProcess();
+    if (viewOnly)
+    {
+        // VIOGPU_RES_UNMAP_VIEW: drop the caller's mappings and nothing else.
+        for (KmdShmemMapping **pm = &m_KmdShmem.Maps; *pm != NULL;)
+        {
+            KmdShmemMapping *m = *pm;
+            if (m->Process != self)
+            {
+                pm = &m->Next;
+                continue;
+            }
+            if (m->UserVa != NULL)
+            {
+                MmUnmapLockedPages(m->UserVa, m->Mdl);
+            }
+            *pm = m->Next;
+            IoFreeMdl(m->Mdl);
+            ObDereferenceObject(m->Process);
+            ExFreePoolWithTag(m, VIOGPUTAG);
+        }
+        return STATUS_SUCCESS;
+    }
+
     // The window backs every process's mapping of this blob, so it can only
     // come down while the caller is the sole live mapper -- tearing it out
     // from under another process would leave that process reading an
     // unbacked BAR range.  Mappings of exited processes were already
     // reclaimed by the OS and only their bookkeeping remains.
-    PEPROCESS self = PsGetCurrentProcess();
     for (KmdShmemMapping *m = m_KmdShmem.Maps; m != NULL; m = m->Next)
     {
         if (m->Process != self && PsGetProcessExitStatus(m->Process) == STATUS_PENDING)

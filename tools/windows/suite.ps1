@@ -53,6 +53,8 @@ T readbacktest "$Dir\readbacktest.exe"
 T vkcompute "$Dir\vkcompute.exe"
 T vkcompute32 "C:\vgpu\t32\vkcompute32.exe"  # prebuilt: no 32-bit Vulkan import library in out/
 T rttest "$Dir\rttest.exe"
+# freed Vulkan memory must give its mapping window back (reserved address space stays flat)
+T vkmapleak "$Dir\vkmapleak.exe"
 T gltest "$Dir\gltest.exe" -ShotAfter 2
 T gltest32 "$Dir\gltest32.exe" -ShotAfter 2
 T cltest "$Dir\cltest.exe"

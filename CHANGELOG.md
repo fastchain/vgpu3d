@@ -1,14 +1,32 @@
 # Changelog
 
-## Unreleased
+## 1.0.26340.12530 (2026-12-06)
+
+Installer: `vgpu3d-setup-1.0.26340.12530.exe`.
 
 ### Fixed
 - **Direct3D 9 windows** showed nothing (black) while the app rendered correctly: windowed D3D9 apps, which Windows
   runs through D3D9On12, now show their frames, 64- and 32-bit (reported with SiglusEngine games, PR #1 by
   eplightning). Turn the new present path off with `HKLM\SOFTWARE\vgpu` `Blt12`=0 (DWORD) or `VGPU_BLT12=0`.
-- Vulkan memory mappings and event handles leaked in long-running apps; 32-bit apps could run out of address
-  space (from the same PR).
-- After two quick restarts in a row (as Windows Update does) the driver no longer refuses to load at the next boot.
+- **Vulkan memory mappings and event handles leaked** in long-running apps, and 32-bit apps could run out of
+  address space (found in the same PR). Every freed mapped buffer kept its address range reserved: 400 x 4 MiB
+  allocate / map / free cycles left 1.6 GiB reserved and 1600 handles open; now nothing is left. The fix is a new
+  driver call that drops only the app's own mapping and waits for nothing, so it costs no frame rate.
+- After two quick restarts in a row (as Windows Update does) the driver no longer refuses to load at the next boot
+  (Code 37).
+
+### Added
+- Test `vkmapleak` (mapping and handle leak check) in the regression suite, now 27 tests; the suite, the job
+  runner and the benchmark scripts live in the repository (`tools/`).
+
+### Known limitations
+- Scores depend on the guest's desktop resolution and on its display being awake, more than on the driver
+  version: 3DMark Steel Nomad gives 3084 on a 1920x1080 desktop and about 2300 on 3840x2160. With the guest
+  display asleep (Windows turns it off after 5 idle minutes) windowed apps run much faster, e.g. GravityMark
+  Direct3D 11 at 181 fps instead of 49 fps: composing and showing the desktop is the bottleneck for windowed
+  Direct3D 11 apps.
+- Opening the first D3D9 window right after a driver update without a reboot can fail to show the window; reboot
+  after updating.
 
 ## 1.0.26313.18562 (2026-11-09)
 

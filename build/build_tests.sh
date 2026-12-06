@@ -39,5 +39,7 @@ for T2 in x86_64 i686; do
 done
 $T-gcc-posix -O2 -Wall -I$R/upstream/khronos/Vulkan-Headers/include -o $O/vkcompute.exe $R/src/umd/vkcompute/vkcompute.c \
   $R/out/vulkan-mingw/libvulkan-1.dll.a
+$T-gcc-posix -O2 -Wall -I$R/upstream/khronos/Vulkan-Headers/include -o $O/vkmapleak.exe $R/src/umd/vkmapleak/vkmapleak.c \
+  $R/out/vulkan-mingw/libvulkan-1.dll.a
 ls -la $O/cltest.exe $O/dmltest.exe $O/vkprops.exe $O/vgpuvram.exe $O/readbacktest.exe $O/blttest_*.exe \
   $O/d3d9test_*.exe $O/d3d11test_*.exe $O/d3d12test_*.exe $O/sharetest_*.exe $O/dsbtest_*.exe $O/vkcompute.exe
