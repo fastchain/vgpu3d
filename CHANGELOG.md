@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Direct3D 9 windows** showed nothing (black) while the app rendered correctly: windowed D3D9 apps, which Windows
+  runs through D3D9On12, now show their frames, 64- and 32-bit (reported with SiglusEngine games, PR #1 by
+  eplightning). Turn the new present path off with `HKLM\SOFTWARE\vgpu` `Blt12`=0 (DWORD) or `VGPU_BLT12=0`.
+- Vulkan memory mappings and event handles leaked in long-running apps; 32-bit apps could run out of address
+  space (from the same PR).
+- After two quick restarts in a row (as Windows Update does) the driver no longer refuses to load at the next boot.
+
 ## 1.0.26313.18562 (2026-11-09)
 
 Installer: `vgpu3d-setup-1.0.26313.18562.exe`.
