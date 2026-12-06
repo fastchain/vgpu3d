@@ -901,3 +901,26 @@ Benchmark scripts: tools/fusion-bench/bench.sh load|check|orbit (MCP tunnelled o
 - Open: DWM crashes once whenever the adapter (re)starts under it (basic display -> vgpu, driver install):
   dxvk_d3d11.dll+0xf6d18 in DxvkImage::assignStorageWithUsage (twice), vulkan_virtio.dll+0x267c66 (once).
 
+### D3D9On12 windows and Venus leaks (PR #1, reworked) (2026-12-06)
+- External PR #1 (eplightning): 32-bit SiglusEngine games rendered but showed no frames through Windows' D3D9
+  (D3D9On12 on our D3D12), and leaked handles and mapping address space. Reproduced without the game: `d3d9test`
+  now holds one colour for a second and reads it from the composed screen inside its (topmost) window. Before:
+  render and readback correct, the window black (64- and 32-bit).
+- Cause: a windowed D3D9 back buffer is BGRX; its blt present names the shared companion, which the KMD's virgl
+  copy into DWM's redirection surface cannot use. Fix, the D3D11 design (vgpuBltSource) for D3D12: such a source
+  presents from a ring of 3 coherent virgl 3D allocations (`vgpu_d3d12_backend.c`). t12Present records a copy into
+  the slot's readback buffer at the end of the open list; after ExecuteCommandLists' CPU-waited gate the CPU copies
+  it into the coherent allocation, before the runtime submits the kernel present. The ring is created once per
+  source and reused (the PR allocated, mapped and freed a kernel allocation per present). Only single-sample BGRX
+  blt presents take it; `VGPU_BLT12=0` or `HKLM\SOFTWARE\vgpu` `Blt12`=0 turns it off.
+- Venus (`vn_renderer_virtgpu_win32.c`, from the PR): private blob and shmem destroys return their mapping window
+  with `RES_RELEASE_WINDOW` (the PR measured 785 MiB of leaked reservations in 42 s before, 8 MiB peak over 12 min
+  after); the temporary fence events are closed on every path (2271 -> 508 handles at 6 minutes); a failed
+  submit signal returns DEVICE_LOST instead of success. Also: `tritonKmWaitPaging` (shared by residency, the D3D11
+  and D3D12 blt allocations), the D3D12 queue gate treats UINT64_MAX (device removed) as not done, and D3D11 and
+  D3D12 share one allocation-cookie counter (two counters under the same bit 31 could collide).
+- Tests (WIN11_3D, debug build 1.0.26340.5207, 4K desktop): `tools/windows/suite.ps1` 26 of 26 pass (D3D9/11/12,
+  DXR, blttest and dsbtest 64/32, readback, Vulkan compute 64/32, RT, GL 64/32, OpenCL, DirectML, sharing in all
+  four bitness pairs). D3D9 window: correct with the new path, black with `VGPU_BLT12=0`, both bitnesses. 120 s
+  D3D9 runs: handles 277 -> 279 (64-bit) and 297 -> 297 (32-bit), reserved address space flat. SiglusEngine itself
+  was not available.
