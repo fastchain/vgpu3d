@@ -9,3 +9,31 @@
 /driver
 *.obj
 *.o
+# build products and logs
+*.exe
+*.dll
+*.sys
+*.pdb
+*.lib
+*.a
+*.cat
+*.zip
+*.log
+# local credentials and environment: never in the repo
+.env
+*.key
+*.pem
+*.pfx
+auth-key*
+# editors, tools, OS
+.vscode/
+.idea/
+.vs/
+*.swp
+*~
+*.orig
+*.rej
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
