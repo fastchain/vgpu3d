@@ -9,3 +9,4 @@ void __outword (u16 p,u16 v){ __asm__ volatile("outw %0,%1"::"a"(v),"Nd"(p)); }
 void __outdword(u16 p,u32 v){ __asm__ volatile("outl %0,%1"::"a"(v),"Nd"(p)); }
 /* Static cookie: acceptable for bring-up builds only. Release builds should seed it in DriverEntry. */
 u64 __security_cookie = 0x00002B992DDFA232ULL;
+void __outbytestring(u16 p, const u8 *buf, unsigned long n) { __asm__ volatile("rep outsb" : "+S"(buf), "+c"(n) : "d"(p) : "memory"); }

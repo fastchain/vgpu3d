@@ -2845,6 +2845,7 @@ void VioGpuVidPN::Flip()
 {
     TryPromoteFlip();
     m_pAdapter->NoteVsync();
+    { static LONG vgN = 0; LONG n = InterlockedIncrement(&vgN); if ((n % 60) == 1) VGT("VSYNC n=%d", n); }
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -2910,6 +2911,7 @@ void VioGpuVidPN::FlipThread(void *ctx)
     // any time-sharing workload thread but still yields to DPCs and other
     // realtime work.
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    VGT("FLIPTHREAD start");
 
     // Force the first loop iteration to program the timer (the thread can be
     // restarted after ReleasePostDisplayOwnership, and the previous run
@@ -2939,7 +2941,8 @@ void VioGpuVidPN::FlipThread(void *ctx)
         if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
         {
             vidpn->m_vsyncTimerPeriod100ns = period100ns;
-            ExSetTimer(vidpn->m_vsyncTimer, -period100ns, period100ns, NULL);
+            BOOLEAN vgWas = ExSetTimer(vidpn->m_vsyncTimer, -period100ns, period100ns, NULL);
+            VGT("VTIMER set period=%lld was=%d timer=%p", period100ns, vgWas, vidpn->m_vsyncTimer);
         }
 
         // Timer tick -> Flip() (vsync interrupt + promote).  Fence-retire
@@ -2956,6 +2959,7 @@ void VioGpuVidPN::FlipThread(void *ctx)
                                                  FALSE,
                                                  NULL,
                                                  NULL);
+        { static LONG vgW = 0; LONG n = InterlockedIncrement(&vgW); if (n <= 5 || (n % 200) == 0) VGT("FLIPWAKE n=%d wait=%x stop=%d", n, wait, (int)vidpn->m_shouldFlipStop); }
         if (vidpn->m_shouldFlipStop)
         {
             break;
@@ -2980,6 +2984,7 @@ VOID VioGpuVidPN::VsyncTimerCallback(PEX_TIMER Timer, PVOID Context)
 {
     UNREFERENCED_PARAMETER(Timer);
     VioGpuVidPN *vidpn = reinterpret_cast<VioGpuVidPN *>(Context);
+    { static LONG vgC = 0; LONG n = InterlockedIncrement(&vgC); if ((n % 60) == 1) VGT("VTICK n=%d", n); }
     KeSetEvent(&vidpn->m_vsyncEvent, IO_NO_INCREMENT, FALSE);
 }
 
