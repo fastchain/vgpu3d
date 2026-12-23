@@ -136,6 +136,15 @@ if ($rc -eq 259) { Write-Host '  package staged; no device was updated' -Foregro
 if ($rc -ne 0 -and $rc -ne 3010) { Fail "pnputil failed ($rc)." }
 # Switching from Microsoft Basic Display leaves the adapter at Code 14 (needs restart) while pnputil returns 0.
 Start-Sleep 3
+# A tripped boot guard leaves the adapter at Code 37 (driver refused to load).  The guard was re-armed
+# above, but when the package itself did not change pnputil leaves the device alone: restart it here,
+# otherwise setup reports success while the adapter stays broken until the next reboot.
+$stuck = Get-PnpDevice -PresentOnly -EA SilentlyContinue | ? { $_.InstanceId -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.Problem -eq 'CM_PROB_FAILED_DRIVER_ENTRY' } | select -First 1
+if ($stuck) {
+  Write-Host '  adapter was held by the boot guard (Code 37); restarting it'
+  pnputil /restart-device "$($stuck.InstanceId)" | Out-Null
+  Start-Sleep 3
+}
 if (Get-PnpDevice -PresentOnly -EA SilentlyContinue | ? { $_.InstanceId -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.Problem -eq 'CM_PROB_NEED_RESTART' }) { $rc = 3010 }
 Write-Host ''
 Write-Host 'If the virtio-gpu adapter still shows the old driver, open Device Manager > Display adapters,' -ForegroundColor Yellow
