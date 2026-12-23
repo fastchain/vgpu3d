@@ -1,4 +1,10 @@
 #pragma once
+#if defined(VGPU_TRACE_FENCES)
+extern "C" void VgT(const char *format, ...);
+#define VGT(...) VgT(__VA_ARGS__)
+#else
+#define VGT(...)
+#endif
 #include "kdebugprint.h"
 
 #define DBG 1
