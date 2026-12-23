@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased: Intel hosts (fixes on top of 1.0.26340.12530)
+
+Found and fixed while bringing the driver up on an Intel Arc iGPU (Meteor Lake, Mesa ANV 26.2, QEMU 11.1.3,
+Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
+
+### Fixed
+- **Intel hosts: every wait stalled, DWM hung, the console stayed blank.** ANV exports host-visible memory
+  uncached and the guest mapped it write-back, so it kept reading stale cache lines for data the GPU had written:
+  Venus fence and semaphore feedback never appeared signalled. Device memory of such hosts is now mapped
+  write-combined (new guest-private blob flag `VIOGPU_BLOB_FLAG_MAP_WC`). The host must honor the guest PAT
+  (`-accel kvm,honor-guest-pat=on` on Intel CPUs, see docs/SETUP.md 2.4); when it does not, the driver logs an
+  error and flushes its feedback slots explicitly, so the desktop still comes up.
+- **Per-frame copies out of write-combined memory** (framebuffer and blt presents, Vulkan/GL window presents) use
+  streaming loads. FurMark 2 (Vulkan, 1080p) on the Arc iGPU: 274 -> 1408 points.
+- **Direct3D 11 and 12 device creation failed (0x887a0020) on Intel hosts.** ANV renders `R32G32B32_FLOAT` but not
+  its `_UINT`/`_SINT` siblings, which split the typeless family the runtime validates. A split family no longer
+  reports multisampling.
+- **Vulkan failed outside the console session** (services, SSH, RDP): `vkCreateInstance` returned
+  `VK_ERROR_DEVICE_LOST` before a host context existed, because the adapter was looked up with
+  `EnumDisplayDevices`/`CreateDC`. It is now found with `D3DKMTEnumAdapters2` (issue #2).
+- **Blue screen (0x7E in `VioGpuAdapter::HWInit`) when the host renderer is down**, e.g. QEMU's seccomp sandbox
+  blocking the Venus render server: the adapter now fails to start with an error instead.
+- **Installer did not continue after the test-signing reboot**: the RunOnce entry pointed at `sysnative`, which
+  64-bit processes cannot resolve. Silent installs now exit 3010 when a reboot is needed.
+- `install.ps1` restarts an adapter the boot guard left at Code 37, warns when the host has no working Vulkan
+  driver, and warns when an Intel host ignores the guest PAT (`tools\vgpuvram.exe`).
+
+### Known limitations
+- On Intel hosts CPU readbacks of GPU memory (D3D11 `Map(READ)`, screenshots) are slower than on hosts with cached
+  host-visible memory.
+- `virsh screenshot` (QMP `screendump`) reports "no surface" while the driver scans out: QEMU cannot dump a GL
+  scanout. Use the SPICE viewer or a guest-side capture.
+
 ## 1.0.26340.12530 (2026-12-06)
 
 Installer: `vgpu3d-setup-1.0.26340.12530.exe`.

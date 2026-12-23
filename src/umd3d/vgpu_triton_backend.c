@@ -21,6 +21,7 @@
 #include "npt_env.h"
 #include "virtio-gpu/virgl_hw.h"
 #include "vgpu_blt.h"
+#include "vgpu_wc_copy.h"
 #include <vulkan/vulkan.h>
 
 static HMODULE g_self;
@@ -1544,7 +1545,8 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
          const uint8_t *s = (const uint8_t *)m.pData + (SIZE_T)y * m.RowPitch;
          uint8_t *t = (uint8_t *)lock.pData + (SIZE_T)y * row;
          if (!swizzle) {
-            memcpy(t, s, row);
+            /* s is a mapped host texture: uncached on Intel hosts */
+            vgpu_copy_from_gpu(t, s, row);
          } else {
             const uint32_t *s32 = (const uint32_t *)s;
             uint32_t *t32 = (uint32_t *)t;

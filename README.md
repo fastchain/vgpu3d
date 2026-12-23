@@ -146,8 +146,9 @@ qemu-system-x86_64 -device virtio-vga-gl,help | grep -E 'blob|hostmem|venus'   #
 ls /usr/libexec/virgl_render_server /usr/lib/*/virgl_render_server 2>/dev/null  # Venus render server
 ```
 
-**2. Check the GPU.** The host Vulkan driver needs 1.3-class features plus dma-buf export
-(NVIDIA proprietary is tested; AMD RADV and Intel ANV are Venus's main targets):
+**2. Check the GPU.** A Vulkan driver for it must be **installed on the host** (QEMU does not pull one in;
+e.g. `vulkan-intel`, `vulkan-radeon`, `mesa-vulkan-drivers`, the NVIDIA driver). It needs 1.3-class features
+plus dma-buf export (NVIDIA proprietary and Intel ANV are tested; AMD RADV is a main Venus target):
 
 ```sh
 vulkaninfo | grep -E 'VK_EXT_external_memory_dma_buf|VK_EXT_image_drm_format_modifier|VK_KHR_external_memory_fd'
@@ -169,6 +170,10 @@ sudo systemctl restart libvirtd
 sudo usermod -aG render libvirt-qemu      # "qemu" on Fedora/Arch
 ls -l /dev/dri/by-path/                   # pick the renderD* of the GPU to use
 ```
+
+**4a. Intel CPU + Intel GPU hosts:** QEMU must run with `-accel kvm,honor-guest-pat=on`, or the guest reads
+stale GPU memory and the desktop never comes up. libvirt cannot express that yet; the wrapper script is in
+[docs/SETUP.md §2.4](docs/SETUP.md#24-intel-hosts-honor-the-guest-pat).
 
 **5. Configure the VM** (start from `docs/examples/WIN11_3D.xml`). The parts that matter:
 
@@ -300,7 +305,9 @@ Progress log and design notes: [docs/STATUS.md](docs/STATUS.md).
 - **Driver install/update restarts the adapter.** Apps using the GPU get a "device removed/lost" error and must
   recreate their device (many simply exit); DWM and the desktop keep running.
 - Light workloads are CPU-bound, and the desktop costs CPU at very high resolutions.
-- Tested on NVIDIA (RTX 4090) only; AMD and Intel hosts are expected to work but are untested.
+- Tested on NVIDIA (RTX 4090) and Intel (Arc Graphics, Meteor Lake); AMD hosts are expected to work but are
+  untested. On Intel hosts the guest reads GPU memory write-combined, so CPU readbacks are slower.
+- The VM must not suspend (S3/S4): it does not resume. The example domain disables both.
 
 Full list and troubleshooting: [docs/SETUP.md §8–9](docs/SETUP.md#8-known-limitations).
 

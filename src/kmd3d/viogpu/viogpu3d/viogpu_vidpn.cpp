@@ -4,6 +4,7 @@
 #include "baseobj.h"
 #include "edid.h"
 #include "trace.h"
+#include "vgpu_wc_copy.h"
 
 static const LONGLONG kVsyncPeriodFallback100ns = 166666LL; // 60 Hz
 
@@ -1968,7 +1969,8 @@ NTSTATUS VioGpuVidPN::PresentToFrameBuffer(_Inout_ VIOGPU_FB_PRESENT_REQ *pReq)
         ProbeForRead((PVOID)pSrc, (SIZE_T)pReq->Pitch * (height - 1) + (SIZE_T)width * 4, 1);
         for (UINT row = 0; row < height; row++)
         {
-            RtlCopyMemory(pBox + (SIZE_T)row * dstPitch, pSrc + (SIZE_T)row * pReq->Pitch, (SIZE_T)width * 4);
+            // pSrc is the presenting process's mapping of host GPU memory (uncached on Intel hosts).
+            VgpuCopyFromGpu(pBox + (SIZE_T)row * dstPitch, pSrc + (SIZE_T)row * pReq->Pitch, (SIZE_T)width * 4);
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)

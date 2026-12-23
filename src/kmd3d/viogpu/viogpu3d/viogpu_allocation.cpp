@@ -4,6 +4,7 @@
 #include "viogpu_allocation.h"
 #include "viogpu_adapter.h"
 #include "virgl_hw.h"
+#include "vgpu_wc_copy.h"
 
 // ntifs.h declarations (exported by ntoskrnl), not pulled in by the WDDM headers.
 extern "C" NTKERNELAPI PEPROCESS IoThreadToProcess(_In_ PETHREAD Thread);
@@ -859,8 +860,9 @@ BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UIN
         const SIZE_T row = (SIZE_T)(x1 - x0) * 4;
         for (LONG y = y0; y < y1; y++)
         {
-            RtlCopyMemory(d + (SIZE_T)y * dstride + (SIZE_T)x0 * 4,
-                          s + (SIZE_T)(y + dy) * sstride + (SIZE_T)(x0 + dx) * 4, row);
+            // The source is a blob window in the write-combined hostmem BAR.
+            VgpuCopyFromGpu(d + (SIZE_T)y * dstride + (SIZE_T)x0 * 4,
+                            s + (SIZE_T)(y + dy) * sstride + (SIZE_T)(x0 + dx) * 4, row);
         }
     }
     return TRUE;
@@ -1670,7 +1672,17 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                         // pages is the SDM-undefined WB/WC alias and produces
                         // stale reads; the Linux guest maps these blobs WB
                         // for the same reason.
-                        userVa = MmMapLockedPagesSpecifyCache(mdl, UserMode, MmCached, NULL, FALSE,
+                        //
+                        // Device memory the host GPU writes without CPU-cache
+                        // coherency is the opposite case: the UMD marks it
+                        // VIOGPU_BLOB_FLAG_MAP_WC (Intel ANV exports its BOs
+                        // write-combined) and a WB mapping here would keep
+                        // returning stale cache lines for data the GPU wrote
+                        // -- Venus feedback slots never appear signalled and
+                        // every wait stalls.
+                        const MEMORY_CACHING_TYPE cacheType =
+                            (m_Blob.Options.blob_flags & VIOGPU_BLOB_FLAG_MAP_WC) ? MmWriteCombined : MmCached;
+                        userVa = MmMapLockedPagesSpecifyCache(mdl, UserMode, cacheType, NULL, FALSE,
                                                               NormalPagePriority);
                     }
                     __except (EXCEPTION_EXECUTE_HANDLER)
