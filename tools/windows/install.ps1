@@ -45,7 +45,17 @@ function Set-VideoMemory {
     $o = & $probe 2>$null
     if ($LASTEXITCODE -eq 0 -and "$o" -match '^\s*(\d+)') { $mb = [int]$matches[1] } else { Start-Sleep 2 }
   }
-  if ($mb -le 0) { Write-Host '  no Venus device answered; skipped' -ForegroundColor Yellow; return }
+  if ($mb -le 0) {
+    Write-Host '  no Venus device answered; skipped' -ForegroundColor Yellow
+    Write-Host '  If Vulkan/Direct3D do not work: check on the HOST that a Vulkan driver is installed for the GPU' -ForegroundColor Yellow
+    Write-Host '  (vulkaninfo --summary, as the user QEMU runs as) and that the QEMU log has no "failed to initialize venus renderer".' -ForegroundColor Yellow
+    return
+  }
+  # Intel hosts export GPU memory uncached; the guest then needs a hypervisor that honors its PAT.
+  if ("$o" -match 'vendor=0x8086' -and "$o" -match 'pat=ignored') {
+    Write-Host '  WARNING: Intel host GPU, but the hypervisor ignores the guest PAT: memory the GPU writes can read back stale.' -ForegroundColor Red
+    Write-Host '  On the host start QEMU with  -accel kvm,honor-guest-pat=on  (see docs/SETUP.md, "Intel hosts").' -ForegroundColor Red
+  }
   $drv = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_Driver').Data
   $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$drv"
   $cur = (Get-ItemProperty $key -EA SilentlyContinue).VideoMemoryMB

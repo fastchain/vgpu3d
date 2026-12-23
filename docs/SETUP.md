@@ -65,8 +65,14 @@ vulkaninfo | grep -E 'VK_EXT_external_memory_dma_buf|VK_EXT_image_drm_format_mod
 | Host GPU | Status |
 |---|---|
 | NVIDIA, proprietary driver | **Tested** (RTX 4090). Works with the egl-headless display in section 4.5. SPICE GL and GPU scanout show black. |
-| AMD (RADV), Intel (ANV) | Not tested here. These are Venus's main targets and are expected to work. |
+| Intel (ANV) | **Tested** (Arc Graphics, Meteor Lake, Mesa 26.2). Needs the extra host setting in section 2.4. |
+| AMD (RADV) | Not tested here. A main Venus target, expected to work. |
 | No Vulkan / very old GPU | Does not work |
+
+The Vulkan driver has to be **installed on the host**, and visible to the user QEMU runs as: QEMU and
+libvirt do not pull it in. On Arch that is `vulkan-intel` / `vulkan-radeon` / `nvidia-utils`, on Debian/Ubuntu
+`mesa-vulkan-drivers`. Without it the Venus render server starts, finds no driver, and the guest's
+`vkCreateInstance` fails with `VK_ERROR_INCOMPATIBLE_DRIVER` (-9); nothing is logged on the host.
 
 ### 2.3 Required host settings
 
@@ -86,6 +92,37 @@ vulkaninfo | grep -E 'VK_EXT_external_memory_dma_buf|VK_EXT_image_drm_format_mod
    AppArmor/SELinux must not block `/dev/dri`. If the host has several GPUs, use
    `ls -l /dev/dri/by-path/` to find the right `renderD*`.
 3. **Shared guest memory.** This is done in the domain XML (section 4.2); nothing to do on the host.
+
+### 2.4 Intel hosts: honor the guest PAT
+
+Intel's Vulkan driver (ANV) keeps memory it exports to other processes **uncached** (write-combined), and
+every host-visible Venus allocation is exported. The guest must read such memory through a write-combined
+mapping too, or it keeps reading stale cache lines: fences and semaphores never appear signalled, every wait
+stalls, DWM hangs and the console stays blank. The driver asks for those mappings itself, but KVM on **Intel
+CPUs** ignores the guest's page attributes unless told otherwise (AMD CPUs always honor them):
+
+```
+-accel kvm,honor-guest-pat=on        # QEMU >= 10.1, host kernel >= 6.16
+```
+
+libvirt has no element for this option and always passes its own `-accel kvm`, so a second `-accel` in
+`qemu:commandline` is ignored. Until it has, point the domain's `<emulator>` at a small wrapper:
+
+```sh
+#!/bin/sh
+# rewrite "-accel kvm" and run the real QEMU with everything else unchanged
+n=$#; i=0; prev=
+while [ "$i" -lt "$n" ]; do
+  a=$1; shift
+  if [ "$prev" = "-accel" ] && [ "$a" = "kvm" ]; then a="kvm,honor-guest-pat=on"; fi
+  prev=$a; set -- "$@" "$a"; i=$((i+1))
+done
+exec /usr/bin/qemu-system-x86_64 "$@"
+```
+
+The installer checks this (`tools\vgpuvram.exe`) and prints a red warning when an Intel host GPU meets an
+ignored PAT. In that state the driver falls back to write-back mappings with explicit cache flushes around
+its own synchronisation data, so the desktop comes up, but data an application maps can still be stale.
 
 ---
 
@@ -342,6 +379,10 @@ webdeploy folder; they're no longer needed.
 |---|---|
 | Black screen, allocation failures or a broken desktop after a "shutdown" (works after a restart) | Fast Startup restored stale driver state against a fresh host: `powercfg /hibernate off` (8) |
 | Guest has no Vulkan; QEMU log: `failed to initialize venus renderer` | `seccomp_sandbox = 0` missing (2.3), or virglrenderer built without Venus |
+| Guest has no Vulkan, `vkCreateInstance` fails with -9, nothing in the QEMU log | no Vulkan driver installed on the host for the QEMU user (2.2) |
+| Intel host: blank console after the driver loads, DWM or the logon screen hang, Vulkan waits time out ("stuck in fence wait") | the host ignores the guest PAT (2.4); `tools\vgpuvram.exe` prints `pat=ignored` |
+| Vulkan works on the desktop but not from a service, SSH or RDP session | releases up to 1.0.26340 looked the adapter up through the window station; update the driver |
+| The VM does not come back from sleep | S3/S4 are not supported: keep `<pm>` suspend disabled as in the example domain, and turn off sleep in the guest |
 | Adapter shows Code 39 after a reinstall | the boot-loop guard tripped (`VgpuBootGuard` ≠ 0 under `HKLM\SYSTEM\CurrentControlSet\Services\VioGpu3D`); re-run the installer, which resets it |
 | Adapter shows Code 43, or falls back to Basic Display | test signing off, package not signed (re-run `install.ps1`), or `blob`/`venus` globals missing |
 | Blocky or smeared areas during fast motion (not a clean split line) | SPICE switches busy areas to lossy video streaming. Host-side choice: `<streaming mode='off'/>` inside the SPICE `<graphics>` element trades bandwidth/CPU for a clean picture |
@@ -359,6 +400,10 @@ webdeploy folder; they're no longer needed.
   4 = information (entry/exit), 5 = verbose (floods DbgView and can fill RAM). Release packages install 2
   and compile everything above errors out, so higher values only take effect with a debug build
   (`build/package_kmd3d.sh` without `release`, which installs 4).
+- The Venus Vulkan driver logs with `VN_DEBUG=init,result` **and** `MESA_LOG_LEVEL=debug` (release builds drop
+  debug-level lines without the second variable); the lines go to stderr.
+- The D3D user-mode driver reports failures through `OutputDebugString` (prefix `Triton:`): run the app under a
+  debugger or DebugView to see them.
 - DXVK (D3D10/11) writes no log unless `DXVK_LOG_LEVEL` is set (`info`, `warn`, ...); the files
   `<app>_d3d11.log` / `<app>_dxgi.log` then appear next to the app, or under `DXVK_LOG_PATH`.
 - `VGPU_STATS_EVERY=<n>` (environment variable) makes the D3D11 UMD log present/copy timings every n frames.
