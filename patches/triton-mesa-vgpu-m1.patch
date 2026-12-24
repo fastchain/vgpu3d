@@ -1804,6 +1804,20 @@ index 7566a9f..9a06d92 100644
  vn_relax(struct vn_relax_state *state);
  
  void
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+index acf5d10..d091f1d 100644
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -574,6 +574,9 @@ vn_device_init(struct vn_device *dev,
+    simple_mtx_init(&dev->mutex, mtx_plain);
+    list_inithead(&dev->chains);
+ 
++   /* vgpu: decide how device memory is mapped before anything maps it */
++   vn_device_probe_host_memory(dev);
++
+    return VK_SUCCESS;
+ 
+ out_feedback_cmd_pools_fini:
 diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
 index 4386d62..4623345 100644
 --- a/src/virtio/vulkan/vn_device_memory.c
@@ -1855,20 +1869,210 @@ index 4386d62..4623345 100644
     *pHandle = vn_renderer_bo_export_handle(dev->renderer, mem->base_bo, is_kmt);
     if (*pHandle == NULL)
 diff --git a/src/virtio/vulkan/vn_feedback.c b/src/virtio/vulkan/vn_feedback.c
-index 8f6afa0..8dcce65 100644
+index 8f6afa0..b339fa8 100644
 --- a/src/virtio/vulkan/vn_feedback.c
 +++ b/src/virtio/vulkan/vn_feedback.c
-@@ -5,6 +5,8 @@
+@@ -5,11 +5,21 @@
  
  #include "vn_feedback.h"
  
++#include "venus-protocol/vn_protocol_driver_fence.h"
++#include "venus-protocol/vn_protocol_driver_queue.h"
++#if DETECT_OS_WINDOWS
++#include <windows.h>
++#endif
++
 +bool vn_feedback_slot_flush = false;
++
 +
  #include "vn_command_buffer.h"
  #include "vn_device.h"
  #include "vn_physical_device.h"
+ #include "vn_query_pool.h"
+ #include "vn_queue.h"
++#include "vn_renderer.h"
+ 
+ static uint32_t
+ vn_get_memory_type_index(const VkPhysicalDeviceMemoryProperties *mem_props,
+@@ -888,3 +898,176 @@ vn_feedback_cmd_pools_fini(struct vn_device *dev)
+ 
+    vk_free(alloc, dev->fb_cmd_pools);
+ }
++
++void
++vn_renderer_set_host_memory_uncached(struct vn_renderer *renderer)
++{
++   if (renderer->host_memory_uncached)
++      return;
++   renderer->host_memory_uncached = true;
++   vn_renderer_host_memory_uncached(renderer);
++#if DETECT_OS_WINDOWS
++   /* swapchain images are then mapped write-combined: the win32 WSI reads
++    * them with streaming loads
++    */
++   extern bool wsi_win32_uncached_source;
++   wsi_win32_uncached_source = !vn_feedback_slot_flush;
++   /* for tools (vgpuvram): how this process maps device memory */
++   SetEnvironmentVariableA("VGPU_HOST_MEMORY",
++                           vn_feedback_slot_flush ? "stale" : "write-combined");
++#endif
++}
++
++/* vgpu: is a plain (write-back) guest mapping of host device memory coherent
++ * with the host GPU?
++ *
++ * Meteor Lake and later Intel CPUs do not share their last-level cache with
++ * the integrated GPU, and ANV gives exportable memory (all of Venus' device
++ * memory) a PAT entry that keeps the GPU from snooping the CPU caches.  The
++ * guest then reads lines it has cached instead of what the GPU wrote, and the
++ * GPU does not see what the guest wrote: fence and semaphore feedback never
++ * arrives and every wait stalls.  A host driver that allocates such memory
++ * CPU-coherent (pat.cached_coherent) behaves like any other host.
++ *
++ * So measure it once, on the first device of a suspect renderer and before
++ * anything else maps device memory: cache a buffer's lines, let the GPU
++ * overwrite them, wait through the ring (no feedback involved) and look.
++ * Any failure counts as "not coherent", which is always safe.
++ */
++void
++vn_device_probe_host_memory(struct vn_device *dev)
++{
++#if DETECT_OS_WINDOWS
++   static simple_mtx_t mutex = SIMPLE_MTX_INITIALIZER;
++   struct vn_renderer *renderer = dev->renderer;
++   const VkAllocationCallbacks *alloc = &dev->base.vk.alloc;
++   VkDevice dev_handle = vn_device_to_handle(dev);
++   enum { PROBE_SIZE = 256 * 1024, PROBE_ROUNDS = 4 };
++   uint32_t stale = UINT32_MAX;
++
++   simple_mtx_lock(&mutex);
++   if (!renderer->host_memory_suspect || renderer->host_memory_uncached)
++      goto out_unlock;
++
++   struct vn_queue *queue = NULL;
++   uint32_t family = 0;
++   for (uint32_t f = 0; f < dev->queue_family_count && !queue; f++) {
++      for (uint32_t i = 0; i < dev->queue_count; i++) {
++         if (dev->queues[i].base.vk.queue_family_index ==
++             dev->queue_families[f]) {
++            queue = &dev->queues[i];
++            family = f;
++            break;
++         }
++      }
++   }
++   struct vn_feedback_buffer *buf = NULL;
++   if (!queue || !dev->fb_cmd_pools ||
++       vn_feedback_buffer_create(dev, PROBE_SIZE, alloc, &buf) != VK_SUCCESS)
++      goto out_decide;
++
++   const VkCommandBufferAllocateInfo cmd_info = {
++      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++      .commandPool = dev->fb_cmd_pools[family].pool_handle,
++      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++      .commandBufferCount = 1,
++   };
++   VkCommandBuffer cmd_handle = VK_NULL_HANDLE;
++   if (vn_AllocateCommandBuffers(dev_handle, &cmd_info, &cmd_handle) !=
++       VK_SUCCESS)
++      goto out_destroy_buffer;
++
++   /* an exportable fence has no feedback slot, and the host forbids blocking
++    * calls: poll its status through the ring
++    */
++   const VkExportFenceCreateInfo export_info = {
++      .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
++      .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
++   };
++   const VkFenceCreateInfo fence_info = {
++      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
++      .pNext = &export_info,
++   };
++   VkFence fence_handle = VK_NULL_HANDLE;
++   if (vn_CreateFence(dev_handle, &fence_info, alloc, &fence_handle) !=
++       VK_SUCCESS)
++      goto out_free_cmd;
++
++   volatile uint32_t *map = buf->data;
++   const uint32_t words = PROBE_SIZE / sizeof(uint32_t);
++   const VkQueue queue_handle = vn_queue_to_handle(queue);
++   uint32_t bad = 0;
++   bool ok = true;
++   for (uint32_t round = 1; round <= PROBE_ROUNDS && ok; round++) {
++      const uint32_t value = 0x56470000u + round;
++      /* put every line in the CPU cache, modified */
++      for (uint32_t i = 0; i < words; i += 16)
++         map[i] = ~value;
++      uint32_t sum = 0;
++      for (uint32_t i = 0; i < words; i += 16)
++         sum += map[i];
++      (void)sum;
++
++      const VkCommandBufferBeginInfo begin_info = {
++         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++      };
++      ok = vn_ResetCommandBuffer(cmd_handle, 0) == VK_SUCCESS &&
++           vn_BeginCommandBuffer(cmd_handle, &begin_info) == VK_SUCCESS;
++      if (!ok)
++         break;
++      vn_CmdFillBuffer(cmd_handle, buf->buf_handle, 0, PROBE_SIZE, value);
++      ok = vn_EndCommandBuffer(cmd_handle) == VK_SUCCESS;
++      if (!ok)
++         break;
++
++      const VkSubmitInfo submit = {
++         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++         .commandBufferCount = 1,
++         .pCommandBuffers = &cmd_handle,
++      };
++      ok = vn_call_vkQueueSubmit(dev->primary_ring, queue_handle, 1, &submit,
++                                 fence_handle) == VK_SUCCESS;
++      VkResult status = VK_NOT_READY;
++      for (uint32_t wait = 0; ok && wait < 2000; wait++) {
++         status = vn_call_vkGetFenceStatus(dev->primary_ring, dev_handle,
++                                           fence_handle);
++         if (status != VK_NOT_READY)
++            break;
++         os_time_sleep(wait < 20 ? 100 : 1000);
++      }
++      ok = ok && status == VK_SUCCESS;
++      if (!ok)
++         break;
++      vn_call_vkResetFences(dev->primary_ring, dev_handle, 1, &fence_handle);
++
++      for (uint32_t i = 0; i < words; i += 16)
++         bad += map[i] != value;
++   }
++   if (ok)
++      stale = bad;
++
++   vn_DestroyFence(dev_handle, fence_handle, alloc);
++out_free_cmd:
++   vn_FreeCommandBuffers(dev_handle, dev->fb_cmd_pools[family].pool_handle, 1,
++                         &cmd_handle);
++out_destroy_buffer:
++   vn_feedback_buffer_destroy(dev, buf, alloc);
++
++out_decide:
++   renderer->host_memory_suspect = false;
++   if (stale) {
++      vn_renderer_set_host_memory_uncached(renderer);
++   } else if (VN_DEBUG(INIT)) {
++      vn_log(dev->instance,
++             "vgpu: host device memory is CPU-coherent: plain mappings");
++   }
++   if (VN_DEBUG(INIT) && stale)
++      vn_log(dev->instance, "vgpu: host memory probe: %u stale lines of %u",
++             stale == UINT32_MAX ? 0 : stale,
++             PROBE_ROUNDS * (PROBE_SIZE / 64));
++
++out_unlock:
++   simple_mtx_unlock(&mutex);
++#endif
++}
 diff --git a/src/virtio/vulkan/vn_feedback.h b/src/virtio/vulkan/vn_feedback.h
-index 2b9b1b5..a2b1171 100644
+index 2b9b1b5..7407564 100644
 --- a/src/virtio/vulkan/vn_feedback.h
 +++ b/src/virtio/vulkan/vn_feedback.h
 @@ -97,9 +97,36 @@ void
@@ -1939,6 +2143,16 @@ index 2b9b1b5..a2b1171 100644
  }
  
  VkResult
+@@ -183,6 +214,9 @@ vn_feedback_cmd_free(VkDevice dev_handle,
+ VkResult
+ vn_feedback_cmd_pools_init(struct vn_device *dev);
+ 
++void
++vn_device_probe_host_memory(struct vn_device *dev);
++
+ void
+ vn_feedback_cmd_pools_fini(struct vn_device *dev);
+ 
 diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
 index 584ccb8..27dd970 100644
 --- a/src/virtio/vulkan/vn_image.c
@@ -2069,7 +2283,7 @@ index 4e18632..30c6b95 100644
  
     /* For VK_ANDROID_external_memory_android_hardware_buffer, real image
 diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
-index 3355409..3cfeaa4 100644
+index 3355409..8fcc113 100644
 --- a/src/virtio/vulkan/vn_physical_device.c
 +++ b/src/virtio/vulkan/vn_physical_device.c
 @@ -9,6 +9,7 @@
@@ -2108,22 +2322,22 @@ index 3355409..3cfeaa4 100644
 +
 +#if DETECT_OS_WINDOWS
 +   /* vgpu: ANV allocates exportable BOs (all Venus device memory is
-+    * exportable on the host) with the write-combined PAT entry, whatever the
-+    * memory type claims, so the guest must not read them through a write-back
-+    * mapping.  VN_VGPU_HOST_WC=0/1 overrides the detection.
++    * exportable on the host) with a PAT entry that keeps the GPU from snooping
++    * the CPU caches, whatever the memory type claims, and the VMM maps them
++    * for the guest with ordinary cached pages: on a host CPU that does not
++    * share its last-level cache with the GPU (Meteor Lake and later) the guest
++    * then reads stale data.  Whether this host does so is measured when the
++    * first device is created (vn_device_probe_host_memory);
++    * VN_VGPU_HOST_WC=0/1 skips the measurement.
 +    */
 +   {
++      struct vn_renderer *renderer = physical_dev->instance->renderer;
 +      const char *wc = getenv("VN_VGPU_HOST_WC");
-+      const bool uncached = wc ? wc[0] == '1'
-+                               : props->driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
-+      if (uncached && !physical_dev->instance->renderer->host_memory_uncached) {
-+         physical_dev->instance->renderer->host_memory_uncached = true;
-+         vn_renderer_host_memory_uncached(physical_dev->instance->renderer);
-+         /* swapchain images are then mapped write-combined: the win32 WSI
-+          * reads them with streaming loads
-+          */
-+         extern bool wsi_win32_uncached_source;
-+         wsi_win32_uncached_source = !vn_feedback_slot_flush;
++      if (wc) {
++         if (wc[0] == '1')
++            vn_renderer_set_host_memory_uncached(renderer);
++      } else if (props->driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
++         renderer->host_memory_suspect = true;
 +      }
 +   }
 +#endif
@@ -2464,7 +2678,7 @@ index fd5d1c7..408bc15 100644
         !(pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT)) {
        uint32_t semaphore_count = pWaitInfo->semaphoreCount;
 diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
-index dbee43f..b2936ad 100644
+index dbee43f..ed0a88f 100644
 --- a/src/virtio/vulkan/vn_renderer.h
 +++ b/src/virtio/vulkan/vn_renderer.h
 @@ -63,6 +63,16 @@ struct vn_renderer_info {
@@ -2503,7 +2717,7 @@ index dbee43f..b2936ad 100644
  };
  
  struct vn_renderer_shmem_ops {
-@@ -253,6 +275,18 @@ struct vn_renderer_sync_ops {
+@@ -253,6 +275,22 @@ struct vn_renderer_sync_ops {
  
  struct vn_renderer {
     struct vn_renderer_info info;
@@ -2519,10 +2733,14 @@ index dbee43f..b2936ad 100644
 +    * known, read by the backend when it maps device memory
 +    */
 +   bool host_memory_uncached;
++   /* vgpu: the host driver is one that may do so (ANV); the first device
++    * created on this renderer measures it, see vn_device_probe_host_memory
++    */
++   bool host_memory_suspect;
     struct vn_renderer_ops ops;
     struct vn_renderer_shmem_ops shmem_ops;
     struct vn_renderer_bo_ops bo_ops;
-@@ -301,6 +335,49 @@ vn_renderer_create(struct vn_instance *instance,
+@@ -301,6 +339,55 @@ vn_renderer_create(struct vn_instance *instance,
  #endif
  }
  
@@ -2538,6 +2756,12 @@ index dbee43f..b2936ad 100644
 +   if (renderer->ops.host_memory_uncached)
 +      renderer->ops.host_memory_uncached(renderer);
 +}
++
++/* vgpu: device memory mapped from now on must not go through a plain
++ * write-back mapping (see host_memory_uncached)
++ */
++void
++vn_renderer_set_host_memory_uncached(struct vn_renderer *renderer);
 +
 +static inline bool
 +vn_renderer_check_lost(struct vn_renderer *renderer)

@@ -171,9 +171,10 @@ sudo usermod -aG render libvirt-qemu      # "qemu" on Fedora/Arch
 ls -l /dev/dri/by-path/                   # pick the renderD* of the GPU to use
 ```
 
-**4a. Intel CPU + Intel GPU hosts:** QEMU must run with `-accel kvm,honor-guest-pat=on`, or the guest reads
-stale GPU memory and the desktop never comes up. libvirt cannot express that yet; the wrapper script is in
-[docs/SETUP.md §2.4](docs/SETUP.md#24-intel-hosts-honor-the-guest-pat).
+**4a. Intel hosts, Meteor Lake and later:** the GPU no longer shares the CPU's last-level cache, and with the
+stock host Vulkan driver guest and GPU do not see each other's writes (the desktop never comes up). Either build
+the patched host driver (`tools/host/build-anv.sh`, recommended and much faster) or run QEMU with
+`-accel kvm,honor-guest-pat=on`: see [docs/SETUP.md §2.4](docs/SETUP.md#24-intel-hosts-meteor-lake-and-later-cpu-coherent-gpu-memory).
 
 **5. Configure the VM** (start from `docs/examples/WIN11_3D.xml`). The parts that matter:
 
@@ -306,7 +307,8 @@ Progress log and design notes: [docs/STATUS.md](docs/STATUS.md).
   recreate their device (many simply exit); DWM and the desktop keep running.
 - Light workloads are CPU-bound, and the desktop costs CPU at very high resolutions.
 - Tested on NVIDIA (RTX 4090) and Intel (Arc Graphics, Meteor Lake); AMD hosts are expected to work but are
-  untested. On Intel hosts the guest reads GPU memory write-combined, so CPU readbacks are slower.
+  untested. Intel hosts from Meteor Lake on need one of the two setups in docs/SETUP.md §2.4; with the stock host
+  driver the guest reads GPU memory write-combined (slow CPU readbacks) and GPU writes are slow.
 - The VM must not suspend (S3/S4): it does not resume. The example domain disables both.
 
 Full list and troubleshooting: [docs/SETUP.md §8–9](docs/SETUP.md#8-known-limitations).

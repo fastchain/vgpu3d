@@ -51,10 +51,11 @@ function Set-VideoMemory {
     Write-Host '  (vulkaninfo --summary, as the user QEMU runs as) and that the QEMU log has no "failed to initialize venus renderer".' -ForegroundColor Yellow
     return
   }
-  # Intel hosts export GPU memory uncached; the guest then needs a hypervisor that honors its PAT.
-  if ("$o" -match 'vendor=0x8086' -and "$o" -match 'pat=ignored') {
-    Write-Host '  WARNING: Intel host GPU, but the hypervisor ignores the guest PAT: memory the GPU writes can read back stale.' -ForegroundColor Red
-    Write-Host '  On the host start QEMU with  -accel kvm,honor-guest-pat=on  (see docs/SETUP.md, "Intel hosts").' -ForegroundColor Red
+  # Some Intel hosts export GPU memory that is not coherent with the CPU caches; the guest then needs
+  # either a host driver that allocates it coherent or a hypervisor that honors its PAT.
+  if ("$o" -match 'memory=stale') {
+    Write-Host '  WARNING: the host GPU writes guest-mapped memory without CPU-cache coherency and the hypervisor ignores' -ForegroundColor Red
+    Write-Host '  the guest PAT: memory the GPU writes can read back stale.  See docs/SETUP.md, "Intel hosts".' -ForegroundColor Red
   }
   $drv = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_Driver').Data
   $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$drv"

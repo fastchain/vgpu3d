@@ -6,14 +6,23 @@ Found and fixed while bringing the driver up on an Intel Arc iGPU (Meteor Lake, 
 Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
 
 ### Fixed
-- **Intel hosts: every wait stalled, DWM hung, the console stayed blank.** ANV exports host-visible memory
-  uncached and the guest mapped it write-back, so it kept reading stale cache lines for data the GPU had written:
-  Venus fence and semaphore feedback never appeared signalled. Device memory of such hosts is now mapped
-  write-combined (new guest-private blob flag `VIOGPU_BLOB_FLAG_MAP_WC`). The host must honor the guest PAT
-  (`-accel kvm,honor-guest-pat=on` on Intel CPUs, see docs/SETUP.md 2.4); when it does not, the driver logs an
-  error and flushes its feedback slots explicitly, so the desktop still comes up.
-- **Per-frame copies out of write-combined memory** (framebuffer and blt presents, Vulkan/GL window presents) use
-  streaming loads. FurMark 2 (Vulkan, 1080p) on the Arc iGPU: 274 -> 1408 points.
+- **Intel hosts (Meteor Lake and later): every wait stalled, DWM hung, the console stayed blank.** These CPUs do
+  not share their last-level cache with the GPU, ANV gives exportable memory (all Venus device memory) a page
+  attribute without CPU-cache snooping, and QEMU maps it for the guest with cached pages: guest and GPU did not see
+  each other's writes, so Venus fence and semaphore feedback never appeared signalled. The Vulkan driver now
+  measures this when a device is created and, on such a host, maps device memory write-combined (new
+  guest-private blob flag `VIOGPU_BLOB_FLAG_MAP_WC`; needs `-accel kvm,honor-guest-pat=on` on Intel CPUs). When
+  the hypervisor ignores the guest PAT as well, it logs an error and flushes its feedback slots explicitly, so the
+  desktop still comes up. See docs/SETUP.md 2.4.
+- **Intel hosts: host-side fix for the same problem, and for slow GPU writes.**
+  `tools/host/mesa-anv-vgpu-export.patch` + `tools/host/build-anv.sh` build a private ANV for QEMU that allocates
+  exportable memory CPU-coherent and without the "displayable" cache policy (opt-in, `ANV_VGPU_EXPORT=mocs,pat`).
+  The guest then uses ordinary mappings and no QEMU option is needed. GravityMark 1080p on an Arc iGPU (185H),
+  Vulkan: 2.5 fps with the stock host driver, 30 fps with the patched one (the policy made one compute pass
+  16 times slower).
+- **Per-frame copies out of write-combined memory** (framebuffer and blt presents, including the RGBA-to-BGRA
+  one, Vulkan/GL window presents) use streaming loads. FurMark 2 (Vulkan, 1080p) on the Arc iGPU with the stock
+  host driver: 274 -> 1408 points.
 - **Direct3D 11 and 12 device creation failed (0x887a0020) on Intel hosts.** ANV renders `R32G32B32_FLOAT` but not
   its `_UINT`/`_SINT` siblings, which split the typeless family the runtime validates. A split family no longer
   reports multisampling.
@@ -25,13 +34,17 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
 - **Installer did not continue after the test-signing reboot**: the RunOnce entry pointed at `sysnative`, which
   64-bit processes cannot resolve. Silent installs now exit 3010 when a reboot is needed.
 - `install.ps1` restarts an adapter the boot guard left at Code 37, warns when the host has no working Vulkan
-  driver, and warns when an Intel host ignores the guest PAT (`tools\vgpuvram.exe`).
+  driver, and warns when the host GPU's memory cannot be read coherently (`tools\vgpuvram.exe`).
 
 ### Known limitations
 - On Intel hosts CPU readbacks of GPU memory (D3D11 `Map(READ)`, screenshots) are slower than on hosts with cached
   host-visible memory.
 - `virsh screenshot` (QMP `screendump`) reports "no surface" while the driver scans out: QEMU cannot dump a GL
   scanout. Use the SPICE viewer or a guest-side capture.
+- Open, seen on the Arc iGPU host with and without the patched host driver: clpeak 3.1.1's ONNX/DirectML test aborts
+  in the Vulkan driver at start-up (the host renderer rejects a command; the suite's `dmltest` passes), and
+  PassMark 12 "Space Battle" (Unity 6, Direct3D 12) stops with a device error. GravityMark Vulkan in a window
+  hung once in four runs.
 
 ## 1.0.26340.12530 (2026-12-06)
 

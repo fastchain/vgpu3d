@@ -1,0 +1,129 @@
+--- a/src/intel/vulkan/anv_private.h	2026-10-28 15:17:44.000000000 +0000
++++ b/src/intel/vulkan/anv_private.h	2026-12-23 21:25:32.343256450 +0000
+@@ -392,6 +392,15 @@
+     * beyond the limit of the mapped null pages (causing a page fault).
+     */
+    ANV_BO_ALLOC_NULL_INITIALIZED_HEAP =   (1 << 23),
++
++   /** vgpu: memory that is exportable but neither imported nor a WSI
++    * (scanout) image, i.e. memory that is shared with a CPU mapping in
++    * another process or with another context of this GPU, never with the
++    * display engine (what a Venus render server allocates for every guest
++    * VkDeviceMemory).
++    * Only set when ANV_VGPU_EXPORT asks for it, see anv_vgpu_export_mode().
++    */
++   ANV_BO_ALLOC_EXPORT_HEAP =             (1 << 24),
+ };
+ 
+ /** Specifies that the BO should be cached and coherent. */
+@@ -495,6 +504,25 @@
+    return bo->alloc_flags & ANV_BO_ALLOC_EXTERNAL;
+ }
+ 
++#define ANV_VGPU_EXPORT_MOCS (1 << 0) /* internal MOCS for export heaps */
++#define ANV_VGPU_EXPORT_PAT  (1 << 1) /* CPU-cache-coherent PAT for export heaps */
++extern int anv_vgpu_export_mode_cached;
++int anv_vgpu_export_mode(void);
++
++/* The "external" MOCS entry keeps displayable surfaces out of the write-back
++ * caches.  A heap that is exported only so that a VMM can map it for a guest
++ * CPU is not a displayable, and on Meteor Lake that entry makes GPU writes to
++ * it several times slower.
++ */
++static inline bool
++anv_bo_needs_external_mocs(const struct anv_bo *bo)
++{
++   if (!(bo->alloc_flags & ANV_BO_ALLOC_EXTERNAL))
++      return false;
++   return !((bo->alloc_flags & ANV_BO_ALLOC_EXPORT_HEAP) &&
++            (anv_vgpu_export_mode_cached & ANV_VGPU_EXPORT_MOCS));
++}
++
+ static inline bool
+ anv_bo_is_vram_only(const struct anv_bo *bo)
+ {
+@@ -3019,7 +3047,7 @@
+          const struct anv_bo *bo,
+          isl_surf_usage_flags_t usage)
+ {
+-   return isl_mocs(&device->isl_dev, usage, bo && anv_bo_is_external(bo));
++   return isl_mocs(&device->isl_dev, usage, bo && anv_bo_needs_external_mocs(bo));
+ }
+ 
+ static inline uint32_t
+--- a/src/intel/vulkan/anv_device.c	2026-10-28 15:17:44.000000000 +0000
++++ b/src/intel/vulkan/anv_device.c	2026-12-23 21:25:32.341628856 +0000
+@@ -1796,6 +1796,10 @@
+    if (mem->vk.export_handle_types || mem->vk.import_handle_type) {
+       alloc_flags |= ANV_BO_ALLOC_EXTERNAL;
+ 
++      if (anv_vgpu_export_mode() && mem->vk.export_handle_types &&
++          !mem->vk.import_handle_type && !wsi_info)
++         alloc_flags |= ANV_BO_ALLOC_EXPORT_HEAP;
++
+       /* wsi has its own way of synchronizing with the compositor */
+       if (!wsi_info && image) {
+          /* Apply implicit sync to be compatible with clients relying on
+@@ -2456,6 +2460,24 @@
+    return VK_SUCCESS;
+ }
+ 
++int anv_vgpu_export_mode_cached = -1;
++
++/* ANV_VGPU_EXPORT=mocs,pat (either or both): see ANV_BO_ALLOC_EXPORT_HEAP. */
++int
++anv_vgpu_export_mode(void)
++{
++   if (anv_vgpu_export_mode_cached < 0) {
++      const char *env = getenv("ANV_VGPU_EXPORT");
++      int mode = 0;
++      if (env && strstr(env, "mocs"))
++         mode |= ANV_VGPU_EXPORT_MOCS;
++      if (env && strstr(env, "pat"))
++         mode |= ANV_VGPU_EXPORT_PAT;
++      anv_vgpu_export_mode_cached = mode;
++   }
++   return anv_vgpu_export_mode_cached;
++}
++
+ const struct intel_device_info_pat_entry *
+ anv_device_get_pat_entry(struct anv_device *device,
+                          enum anv_bo_alloc_flags alloc_flags)
+@@ -2471,6 +2493,15 @@
+    if (alloc_flags & ANV_BO_ALLOC_IMPORTED)
+       return &device->info->pat.cached_coherent;
+ 
++   /* vgpu: a heap exported for a CPU mapping in another process (a VMM maps
++    * it for its guest with ordinary cached pages): let the GPU snoop the CPU
++    * caches, like for an imported BO, so both sides see each other's writes.
++    */
++   if ((alloc_flags & ANV_BO_ALLOC_EXPORT_HEAP) &&
++       (anv_vgpu_export_mode_cached & ANV_VGPU_EXPORT_PAT) &&
++       !anv_physical_device_has_vram(device->physical))
++      return &device->info->pat.cached_coherent;
++
+    if (alloc_flags & (ANV_BO_ALLOC_EXTERNAL | ANV_BO_ALLOC_SCANOUT))
+       return &device->info->pat.scanout;
+ 
+--- a/src/intel/vulkan/anv_buffer.c	2026-10-28 15:17:44.000000000 +0000
++++ b/src/intel/vulkan/anv_buffer.c	2026-12-23 21:18:51.688615079 +0000
+@@ -353,7 +353,7 @@
+    isl_buffer_fill_state(&device->isl_dev, surface_state_ptr,
+                          .address = anv_address_physical(address),
+                          .mocs = isl_mocs(&device->isl_dev, usage,
+-                                          address.bo && anv_bo_is_external(address.bo)),
++                                          address.bo && anv_bo_needs_external_mocs(address.bo)),
+                          .size_B = range,
+                          .format = format,
+                          .swizzle = swizzle,
+--- a/src/intel/vulkan/anv_descriptor_set.c	2026-10-28 15:17:44.000000000 +0000
++++ b/src/intel/vulkan/anv_descriptor_set.c	2026-12-23 21:18:51.689207659 +0000
+@@ -2325,7 +2325,7 @@
+       isl_buffer_fill_state(&device->isl_dev, desc_map,
+                             .address = anv_address_physical(bind_addr),
+                             .mocs = isl_mocs(&device->isl_dev, usage,
+-                                             bind_addr.bo && anv_bo_is_external(bind_addr.bo)),
++                                             bind_addr.bo && anv_bo_needs_external_mocs(bind_addr.bo)),
+                             .size_B = desc->bind_range,
+                             .format = format,
+                             .swizzle = ISL_SWIZZLE_IDENTITY,

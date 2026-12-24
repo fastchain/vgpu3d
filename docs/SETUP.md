@@ -93,13 +93,43 @@ libvirt do not pull it in. On Arch that is `vulkan-intel` / `vulkan-radeon` / `n
    `ls -l /dev/dri/by-path/` to find the right `renderD*`.
 3. **Shared guest memory.** This is done in the domain XML (section 4.2); nothing to do on the host.
 
-### 2.4 Intel hosts: honor the guest PAT
+### 2.4 Intel hosts (Meteor Lake and later): CPU-coherent GPU memory
 
-Intel's Vulkan driver (ANV) keeps memory it exports to other processes **uncached** (write-combined), and
-every host-visible Venus allocation is exported. The guest must read such memory through a write-combined
-mapping too, or it keeps reading stale cache lines: fences and semaphores never appear signalled, every wait
-stalls, DWM hangs and the console stays blank. The driver asks for those mappings itself, but KVM on **Intel
-CPUs** ignores the guest's page attributes unless told otherwise (AMD CPUs always honor them):
+**The problem.** Since Meteor Lake, Intel CPUs no longer share their last-level cache with the integrated
+GPU. Intel's Vulkan driver (ANV) gives memory it exports to other processes a page attribute that keeps the
+GPU from snooping the CPU caches, and Venus exports *every* guest allocation, because QEMU maps it for the
+guest, with ordinary cached pages. The two sides then stop seeing each other's writes: the guest reads the
+lines it has cached instead of what the GPU wrote, fences and semaphores never appear signalled, every wait
+stalls, DWM hangs and the console stays blank. (A Linux guest on the same host has the same problem; it is
+not specific to Windows.) ANV also addresses exported memory with its "displayable" cache policy, which
+makes GPU writes to it several times slower.
+
+The guest driver measures this when a Vulkan device is created (GPU fills a buffer, the guest reads it
+through a plain mapping) and picks the best mode the host allows. `tools\vgpuvram.exe` prints the outcome
+(`memory=coherent|write-combined|stale`). There are two ways to give it a working one:
+
+**A. A host Vulkan driver that allocates this memory coherent (recommended).**
+`tools/host/mesa-anv-vgpu-export.patch` adds an opt-in mode to ANV: exportable, non-scanout memory gets the
+CPU-coherent page attribute and the normal cache policy. `tools/host/build-anv.sh` builds a private copy of
+the driver for the Mesa version the host runs; nothing is installed system-wide, only QEMU loads it:
+
+```sh
+tools/host/build-anv.sh mesa-26.2.6.tar.xz "/var/lib/libvirt/vgpu3d"
+```
+```xml
+<qemu:commandline>
+  <qemu:env name='VK_DRIVER_FILES' value='/var/lib/libvirt/vgpu3d/intel_icd_vgpu.json'/>
+  <qemu:env name='ANV_VGPU_EXPORT' value='mocs,pat'/>
+</qemu:commandline>
+```
+
+The guest then uses ordinary mappings (`memory=coherent`), QEMU needs no special options, and GPU-heavy
+work no longer pays for the displayable cache policy. On a Core Ultra 9 185H (Arc iGPU), GravityMark
+at 1080p went from 2.5 to 30 fps in Vulkan with this driver (the same GPU reaches 44 to 46 fps natively on Linux).
+
+**B. Stock host driver: honor the guest PAT.** Without the patch the driver maps such memory
+write-combined, which reads the GPU's data uncached and therefore coherently. KVM on **Intel CPUs**
+ignores the guest's page attributes unless told otherwise (AMD CPUs always honor them):
 
 ```
 -accel kvm,honor-guest-pat=on        # QEMU >= 10.1, host kernel >= 6.16
@@ -120,9 +150,13 @@ done
 exec /usr/bin/qemu-system-x86_64 "$@"
 ```
 
-The installer checks this (`tools\vgpuvram.exe`) and prints a red warning when an Intel host GPU meets an
-ignored PAT. In that state the driver falls back to write-back mappings with explicit cache flushes around
-its own synchronisation data, so the desktop comes up, but data an application maps can still be stale.
+This is correct but slow: every read of GPU memory in the guest is uncached (the driver's own frame
+copies use streaming loads), and the host GPU still writes through the displayable cache policy
+(on the 185H, GravityMark at 1080p: OpenGL 4 fps, Vulkan and Direct3D 11 too slow to finish; Direct3D 12 29 fps and Unigine Heaven Direct3D 11 23 fps are not affected).
+
+**Neither.** The installer prints a red warning (`memory=stale`). The driver falls back to plain mappings
+with explicit cache flushes around its own synchronisation data, so the desktop comes up, but data an
+application maps can still be stale.
 
 ---
 
@@ -380,7 +414,7 @@ webdeploy folder; they're no longer needed.
 | Black screen, allocation failures or a broken desktop after a "shutdown" (works after a restart) | Fast Startup restored stale driver state against a fresh host: `powercfg /hibernate off` (8) |
 | Guest has no Vulkan; QEMU log: `failed to initialize venus renderer` | `seccomp_sandbox = 0` missing (2.3), or virglrenderer built without Venus |
 | Guest has no Vulkan, `vkCreateInstance` fails with -9, nothing in the QEMU log | no Vulkan driver installed on the host for the QEMU user (2.2) |
-| Intel host: blank console after the driver loads, DWM or the logon screen hang, Vulkan waits time out ("stuck in fence wait") | the host ignores the guest PAT (2.4); `tools\vgpuvram.exe` prints `pat=ignored` |
+| Intel host: blank console after the driver loads, DWM or the logon screen hang, Vulkan waits time out ("stuck in fence wait") | GPU memory is not CPU-coherent on this host and the hypervisor ignores the guest PAT (2.4); `tools\vgpuvram.exe` prints `memory=stale` |
 | Vulkan works on the desktop but not from a service, SSH or RDP session | releases up to 1.0.26340 looked the adapter up through the window station; update the driver |
 | The VM does not come back from sleep | S3/S4 are not supported: keep `<pm>` suspend disabled as in the example domain, and turn off sleep in the guest |
 | Adapter shows Code 39 after a reinstall | the boot-loop guard tripped (`VgpuBootGuard` ≠ 0 under `HKLM\SYSTEM\CurrentControlSet\Services\VioGpu3D`); re-run the installer, which resets it |
