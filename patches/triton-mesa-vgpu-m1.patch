@@ -4178,7 +4178,7 @@ index 10669f8..1a43a7e 100644
     VkExportMemoryAllocateInfo memory_export_info;
     VkImportMemoryHostPointerInfoEXT host_ptr_info;
 diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
-index df41fd9..c1561f1 100644
+index df41fd9..20ce630 100644
 --- a/src/vulkan/wsi/wsi_common_win32.cpp
 +++ b/src/vulkan/wsi/wsi_common_win32.cpp
 @@ -32,9 +32,21 @@
@@ -4508,7 +4508,7 @@ index df41fd9..c1561f1 100644
  
     *image_index = index;
     chain->images[index].state = WSI_IMAGE_DRAWING;
-@@ -734,11 +985,19 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+@@ -734,11 +985,25 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
     if (chain->dxgi)
        return wsi_win32_queue_present_dxgi(chain, image, damage);
  
@@ -4525,11 +4525,17 @@ index df41fd9..c1561f1 100644
  
     for (unsigned h = 0; h < chain->extent.height; h++) {
 -      memcpy(dptr, ptr, chain->extent.width * 4);
-+      util_streaming_load_memcpy(dptr, ptr, chain->extent.width * 4);
++      /* vgpu: streaming loads only where the image is mapped write-combined;
++       * on write-back memory the plain memcpy is the faster one
++       */
++      if (wsi_win32_uncached_source)
++         util_streaming_load_memcpy(dptr, ptr, chain->extent.width * 4);
++      else
++         memcpy(dptr, ptr, chain->extent.width * 4);
        dptr += image->sw.bmp_row_pitch;
        ptr += image->base.row_pitches[0];
     }
-@@ -901,6 +1160,9 @@ wsi_win32_surface_create_swapchain(
+@@ -901,6 +1166,9 @@ wsi_win32_surface_create_swapchain(
        chain->base.image_count++;
     }
  
@@ -4539,7 +4545,7 @@ index df41fd9..c1561f1 100644
     *swapchain_out = &chain->base;
  
     return VK_SUCCESS;
-@@ -987,6 +1249,7 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
+@@ -987,6 +1255,7 @@ wsi_win32_init_wsi(struct wsi_device *wsi_device,
     wsi->physical_device = physical_device;
     wsi->alloc = alloc;
     wsi->wsi = wsi_device;

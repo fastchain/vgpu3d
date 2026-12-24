@@ -6,6 +6,8 @@
 #include "virgl_hw.h"
 #include "vgpu_wc_copy.h"
 
+LONG g_VgpuHostMemoryUncached = 0;
+
 // ntifs.h declarations (exported by ntoskrnl), not pulled in by the WDDM headers.
 extern "C" NTKERNELAPI PEPROCESS IoThreadToProcess(_In_ PETHREAD Thread);
 extern "C" NTSYSAPI NTSTATUS NTAPI ZwAllocateVirtualMemory(_In_ HANDLE ProcessHandle, _Inout_ PVOID *BaseAddress,
@@ -860,9 +862,9 @@ BOOLEAN VioGpuAllocation::CpuBltTo(VioGpuAllocation *dst, const RECT *rects, UIN
         const SIZE_T row = (SIZE_T)(x1 - x0) * 4;
         for (LONG y = y0; y < y1; y++)
         {
-            // The source is a blob window in the write-combined hostmem BAR.
-            VgpuCopyFromGpu(d + (SIZE_T)y * dstride + (SIZE_T)x0 * 4,
-                            s + (SIZE_T)(y + dy) * sstride + (SIZE_T)(x0 + dx) * 4, row);
+            // Both sides are guest pages mapped cached (CpuMapLocked refuses blobs).
+            RtlCopyMemory(d + (SIZE_T)y * dstride + (SIZE_T)x0 * 4,
+                          s + (SIZE_T)(y + dy) * sstride + (SIZE_T)(x0 + dx) * 4, row);
         }
     }
     return TRUE;
@@ -1682,6 +1684,10 @@ NTSTATUS VioGpuAllocation::EscapeResourceInfo(VIOGPU_RES_INFO_REQ *resInfo, VioG
                         // every wait stalls.
                         const MEMORY_CACHING_TYPE cacheType =
                             (m_Blob.Options.blob_flags & VIOGPU_BLOB_FLAG_MAP_WC) ? MmWriteCombined : MmCached;
+                        if (cacheType == MmWriteCombined)
+                        {
+                            InterlockedExchange(&g_VgpuHostMemoryUncached, 1);
+                        }
                         userVa = MmMapLockedPagesSpecifyCache(mdl, UserMode, cacheType, NULL, FALSE,
                                                               NormalPagePriority);
                     }
