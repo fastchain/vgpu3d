@@ -56,6 +56,23 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
 - `install.ps1` restarts an adapter the boot guard left at Code 37, warns when the host has no working Vulkan
   driver, and warns when the host GPU's memory cannot be read coherently (`tools\vgpuvram.exe`).
 
+### Measured
+Build 1.0.26359.45520 on the Arc iGPU (Core Ultra 9 185H, patched host ANV, 1920x1200 desktop), one run each on
+an otherwise idle host, no host kernel event during the run:
+
+| Benchmark | Vulkan | Direct3D 12 | OpenGL | Direct3D 11 |
+|---|---|---|---|---|
+| GravityMark 1080p window | 4851 | 4327 | 5020 | 3336 |
+| GravityMark 4K fullscreen | 2959 | 2653 | 2957 | 2405 |
+| FurMark 2 1080p | 1419 | | 1315 | |
+| Superposition 1080p, high quality | | | 2088 | 1746 |
+| Heaven 1080p window (fps) | | | 29.9 | 27.4 |
+| Valley 1080p window (fps) | | | 23.8 | |
+
+Heaven Direct3D 11 fullscreen: 53.1 fps at 1080p, 10.5 fps at 4K. PassMark 12 3D Mark: 4268 (Space Battle 14.0,
+Mandelbrot 15.9, N-Body Gravity 20.0 fps). Scores of the same build moved by up to 10 % between runs
+(GravityMark 4K Vulkan 2908 to 3373), and by far more when anything else used the host GPU.
+
 ### Known limitations
 - On Intel hosts CPU readbacks of GPU memory (D3D11 `Map(READ)`, screenshots) are slower than on hosts with cached
   host-visible memory.
@@ -63,8 +80,10 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   scanout. Use the SPICE viewer or a guest-side capture.
 - Direct3D 12 reports programmable sample positions tier 1 without implementing them: `SetSamplePositions` has
   no effect and rendering uses the standard positions (see the Space Battle fix above).
-- Open, same host: clpeak 3.1.1 crashed once at the start of its DirectML section (access violation in
-  vkd3d-proton's DXIL bitcode reader, `LLVMBC::BitcodeReader::decodeAbbrevParam`); 19 further starts passed.
+- Open, same host: clpeak 3.1.1 sometimes crashes at the start of its DirectML section (access violation in
+  vkd3d-proton's DXIL bitcode reader, `LLVMBC::BitcodeReader::decodeAbbrevParam`). Seen in 2 of 3 runs inside
+  the full benchmark sequence (after Superposition OpenGL), in none of 17 starts on their own; the OpenCL
+  section before it completes.
 - Open, same host: about once in several GravityMark Vulkan runs one fence signal is not seen by the guest although
   the host reports the fence signalled and logs no error. The wait check above repairs it; the cause is not known.
 
