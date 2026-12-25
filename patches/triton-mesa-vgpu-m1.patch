@@ -1869,7 +1869,7 @@ index 4386d62..4623345 100644
     *pHandle = vn_renderer_bo_export_handle(dev->renderer, mem->base_bo, is_kmt);
     if (*pHandle == NULL)
 diff --git a/src/virtio/vulkan/vn_feedback.c b/src/virtio/vulkan/vn_feedback.c
-index 8f6afa0..b339fa8 100644
+index 8f6afa0..c150a3b 100644
 --- a/src/virtio/vulkan/vn_feedback.c
 +++ b/src/virtio/vulkan/vn_feedback.c
 @@ -5,11 +5,21 @@
@@ -1894,7 +1894,35 @@ index 8f6afa0..b339fa8 100644
  
  static uint32_t
  vn_get_memory_type_index(const VkPhysicalDeviceMemoryProperties *mem_props,
-@@ -888,3 +898,176 @@ vn_feedback_cmd_pools_fini(struct vn_device *dev)
+@@ -643,11 +653,25 @@ vn_query_feedback_cmd_record_internal(VkCommandBuffer cmd_handle,
+        *
+        * So we can reuse the flush barrier after this copy cmd.
+        */
++      /* vgpu: not on ANV.  There the wait is a GPU-side poll of the query's
++       * availability (MI_SEMAPHORE_WAIT) with no way out: a query that never
++       * becomes available stalls the context until the kernel cancels the
++       * request after 20 s and bans it.  ANV executes a batch's query writes
++       * in order (it stalls the command streamer itself where it has to), so
++       * without the bit the copy still sees every query ended earlier in the
++       * submission and reports the others as unavailable.
++       */
++      struct vn_command_buffer *cmd = vn_command_buffer_from_handle(cmd_handle);
++      struct vn_device *dev = vn_device_from_vk(cmd->base.vk.pool->base.device);
++      const VkQueryResultFlags wait_flag =
++         dev->physical_device->renderer_driver_id ==
++               VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA
++            ? 0
++            : VK_QUERY_RESULT_WAIT_BIT;
+       vn_CmdCopyQueryPoolResults(cmd_handle, pool_handle, query, count,
+                                  pool->fb_buf->buf_handle, offset, slot_size,
+                                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+-                                    VK_QUERY_RESULT_64_BIT |
+-                                    VK_QUERY_RESULT_WAIT_BIT);
++                                    VK_QUERY_RESULT_64_BIT | wait_flag);
+    } else {
+       vn_CmdFillBuffer(cmd_handle, pool->fb_buf->buf_handle, offset, buf_size,
+                        0);
+@@ -888,3 +912,176 @@ vn_feedback_cmd_pools_fini(struct vn_device *dev)
  
     vk_free(alloc, dev->fb_cmd_pools);
  }
@@ -2469,7 +2497,7 @@ index 3db33dc..93f1e17 100644
  }
  
 diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
-index fd5d1c7..408bc15 100644
+index fd5d1c7..49b69ac 100644
 --- a/src/virtio/vulkan/vn_queue.c
 +++ b/src/virtio/vulkan/vn_queue.c
 @@ -1009,6 +1009,50 @@ vn_queue_submission_prepare_submit(struct vn_queue_submission *submit)
@@ -2628,7 +2656,180 @@ index fd5d1c7..408bc15 100644
        break;
     default:
        assert(result == VK_SUCCESS || result < 0);
-@@ -2321,8 +2431,25 @@ vn_CreateSemaphore(VkDevice device,
+@@ -1863,6 +1973,142 @@ vn_update_sync_result(struct vn_device *dev,
+    return result;
+ }
+ 
++/* vgpu: a wait on a feedback slot that makes no progress.  Feedback relies on
++ * the guest seeing what the host GPU wrote into the slot.  When that write
++ * never happens (the host kernel cancelled the request) or stays invisible,
++ * the wait would never end.  So after 250 ms and then once a second, look at
++ * the slot past the CPU cache and ask the host for the real state, repair
++ * what was missed and report it.  VN_VGPU_STALL_LOG=<file> logs every check.
++ */
++#define VN_SYNC_STALL_FIRST_CHECK_NS (250ll * 1000 * 1000)
++#define VN_SYNC_STALL_CHECK_NS (1000ll * 1000 * 1000)
++
++static void
++vn_sync_stall_log(struct vn_device *dev, bool repaired, const char *fmt, ...)
++{
++   char buf[256];
++   va_list ap;
++   va_start(ap, fmt);
++   vsnprintf(buf, sizeof(buf), fmt, ap);
++   va_end(ap);
++
++   static int warned;
++   if (repaired && p_atomic_inc_return(&warned) <= 8)
++      mesa_loge("vgpu: %s", buf);
++   const char *path = os_get_option("VN_VGPU_STALL_LOG");
++   if (path) {
++      FILE *f = fopen(path, "a");
++      if (f) {
++         fprintf(f, "%llu %s\n", (unsigned long long)(os_time_get_nano() / 1000000), buf);
++         fclose(f);
++      }
++   }
++}
++
++#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
++static inline void
++vn_sync_stall_flush_slot(struct vn_feedback_slot *slot)
++{
++   _mm_mfence();
++   _mm_clflush(slot->data);
++   _mm_mfence();
++}
++#else
++static inline void
++vn_sync_stall_flush_slot(struct vn_feedback_slot *slot)
++{
++}
++#endif
++
++/* The GPU's write was in memory and the CPU cache hid it.  A signal that
++ * lands between the two reads looks the same, so only the second time turns
++ * on the slot flushes for good.
++ */
++static void
++vn_sync_stall_note_stale(struct vn_device *dev, const char *what, void *handle)
++{
++   static int stale;
++   const bool flush = p_atomic_inc_return(&stale) >= 2;
++   vn_sync_stall_log(dev, true, "%s %p: stale feedback slot%s", what, handle,
++                     flush ? ": flushing slots from now on" : "");
++   if (flush)
++      vn_feedback_slot_flush = true;
++}
++
++static void
++vn_fence_stall_check(struct vn_device *dev, VkDevice device, VkFence handle)
++{
++   struct vn_fence *fence = vn_fence_from_handle(handle);
++   if (fence->payload->type != VN_SYNC_TYPE_DEVICE_ONLY ||
++       !fence->feedback.pollable || !fence->feedback.slot)
++      return;
++
++   struct vn_feedback_slot *slot = fence->feedback.slot;
++   const VkResult cached = *slot->status;
++   if (cached == VK_SUCCESS)
++      return;
++   vn_sync_stall_flush_slot(slot);
++   const VkResult flushed = *slot->status;
++   if (flushed == VK_SUCCESS) {
++      /* the GPU's write was there, the CPU cache hid it */
++      vn_sync_stall_note_stale(dev, "fence", (void *)handle);
++      return;
++   }
++   const VkResult host =
++      vn_call_vkGetFenceStatus(dev->primary_ring, device, handle);
++   vn_sync_stall_log(dev, host == VK_SUCCESS, "fence %p: slot %d, host status %d%s", (void *)handle,
++                     flushed, host, host == VK_SUCCESS ? ": feedback lost, repaired" : "");
++   if (host == VK_SUCCESS)
++      vn_feedback_set_status(slot, VK_SUCCESS);
++}
++
++static void
++vn_semaphore_stall_check(struct vn_device *dev,
++                         VkDevice device,
++                         VkSemaphore handle,
++                         uint64_t wanted)
++{
++   struct vn_semaphore *sem = vn_semaphore_from_handle(handle);
++   if (sem->payload->type != VN_SYNC_TYPE_DEVICE_ONLY ||
++       !sem->feedback.pollable || !sem->feedback.slot)
++      return;
++
++   struct vn_feedback_slot *slot = sem->feedback.slot;
++   const uint64_t cached = *slot->counter;
++   vn_sync_stall_flush_slot(slot);
++   const uint64_t flushed = *slot->counter;
++   if (flushed != cached) {
++      vn_sync_stall_note_stale(dev, "semaphore", (void *)handle);
++      if (flushed >= wanted)
++         return;
++   }
++   uint64_t host = 0;
++   if (vn_call_vkGetSemaphoreCounterValue(dev->primary_ring, device, handle, &host) != VK_SUCCESS)
++      return;
++   simple_mtx_lock(&sem->feedback.counter_mtx);
++   const uint64_t known = MAX2(flushed, sem->feedback.signaled_counter);
++   if (host > known)
++      sem->feedback.signaled_counter = host;
++   simple_mtx_unlock(&sem->feedback.counter_mtx);
++   vn_sync_stall_log(dev, host > known, "semaphore %p: slot %llu, known %llu, host %llu, wanted %llu%s", (void *)handle,
++                     (unsigned long long)flushed, (unsigned long long)known, (unsigned long long)host,
++                     (unsigned long long)wanted, host > known ? ": feedback lost, repaired" : "");
++}
++
++static bool
++vn_sync_stall_due(int64_t *next_check)
++{
++   const int64_t now = os_time_get_nano();
++   if (!*next_check) {
++      *next_check = now + VN_SYNC_STALL_FIRST_CHECK_NS;
++      return false;
++   }
++   if (now < *next_check)
++      return false;
++   *next_check = now + VN_SYNC_STALL_CHECK_NS;
++   return true;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_WaitForFences(VkDevice device,
+                  uint32_t fenceCount,
+@@ -1875,6 +2121,7 @@ vn_WaitForFences(VkDevice device,
+ 
+    const int64_t abs_timeout = os_time_get_absolute_timeout(timeout);
+    VkResult result = VK_NOT_READY;
++   int64_t stall_check = 0;
+    if (fenceCount > 1 && waitAll) {
+       STACK_ARRAY(VkFence, fences, fenceCount);
+       typed_memcpy(fences, pFences, fenceCount);
+@@ -1883,6 +2130,10 @@ vn_WaitForFences(VkDevice device,
+          vn_relax_init(dev->instance, VN_RELAX_REASON_FENCE);
+       while (result == VK_NOT_READY) {
+          result = vn_remove_signaled_fences(device, fences, &fenceCount);
++         if (result == VK_NOT_READY && vn_sync_stall_due(&stall_check)) {
++            for (uint32_t i = 0; i < fenceCount; i++)
++               vn_fence_stall_check(dev, device, fences[i]);
++         }
+          result =
+             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
+       }
+@@ -1894,6 +2145,10 @@ vn_WaitForFences(VkDevice device,
+          vn_relax_init(dev->instance, VN_RELAX_REASON_FENCE);
+       while (result == VK_NOT_READY) {
+          result = vn_find_first_signaled_fence(device, pFences, fenceCount);
++         if (result == VK_NOT_READY && vn_sync_stall_due(&stall_check)) {
++            for (uint32_t i = 0; i < fenceCount; i++)
++               vn_fence_stall_check(dev, device, pFences[i]);
++         }
+          result =
+             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
+       }
+@@ -2321,8 +2576,25 @@ vn_CreateSemaphore(VkDevice device,
     }
  
     VkSemaphore sem_handle = vn_semaphore_to_handle(sem);
@@ -2654,7 +2855,7 @@ index fd5d1c7..408bc15 100644
  
     *pSemaphore = sem_handle;
  
-@@ -2472,6 +2599,10 @@ vn_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
+@@ -2472,6 +2744,10 @@ vn_SignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo *pSignalInfo)
     struct vn_device *dev = vn_device_from_handle(device);
     struct vn_semaphore *sem =
        vn_semaphore_from_handle(pSignalInfo->semaphore);
@@ -2665,10 +2866,11 @@ index fd5d1c7..408bc15 100644
  
     vn_async_vkSignalSemaphore(dev->primary_ring, device, pSignalInfo);
  
-@@ -2542,6 +2673,11 @@ vn_WaitSemaphores(VkDevice device,
+@@ -2542,6 +2818,12 @@ vn_WaitSemaphores(VkDevice device,
  
     const int64_t abs_timeout = os_time_get_absolute_timeout(timeout);
     VkResult result = VK_NOT_READY;
++   int64_t stall_check = 0;
 +#ifdef _WIN32
 +   if (vn_vgpu_trace_on() && timeout > 1000000)
 +      vn_vgpu_trace("vnwait n=%u first %p:%llu timeout=%llu", pWaitInfo->semaphoreCount, (void *)pWaitInfo->pSemaphores[0],
@@ -2677,6 +2879,28 @@ index fd5d1c7..408bc15 100644
     if (pWaitInfo->semaphoreCount > 1 &&
         !(pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT)) {
        uint32_t semaphore_count = pWaitInfo->semaphoreCount;
+@@ -2555,6 +2837,10 @@ vn_WaitSemaphores(VkDevice device,
+       while (result == VK_NOT_READY) {
+          result = vn_remove_signaled_semaphores(device, semaphores, values,
+                                                 &semaphore_count);
++         if (result == VK_NOT_READY && vn_sync_stall_due(&stall_check)) {
++            for (uint32_t i = 0; i < semaphore_count; i++)
++               vn_semaphore_stall_check(dev, device, semaphores[i], values[i]);
++         }
+          result =
+             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
+       }
+@@ -2569,6 +2855,10 @@ vn_WaitSemaphores(VkDevice device,
+          result = vn_find_first_signaled_semaphore(
+             device, pWaitInfo->pSemaphores, pWaitInfo->pValues,
+             pWaitInfo->semaphoreCount);
++         if (result == VK_NOT_READY && vn_sync_stall_due(&stall_check)) {
++            for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; i++)
++               vn_semaphore_stall_check(dev, device, pWaitInfo->pSemaphores[i], pWaitInfo->pValues[i]);
++         }
+          result =
+             vn_update_sync_result(dev, result, abs_timeout, &relax_state);
+       }
 diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
 index dbee43f..ed0a88f 100644
 --- a/src/virtio/vulkan/vn_renderer.h
