@@ -21,6 +21,7 @@ Start with `README.md`, then `docs/SETUP.md`, then `docs/STATUS.md` (newest sect
   git -C upstream/dxvk diff v3.1.1 HEAD > patches/dxvk-vgpu.patch
   git -C upstream/triton/mesa diff $(git -C upstream/triton/mesa merge-base HEAD neptune) HEAD > patches/triton-mesa-vgpu-m1.patch
   git -C upstream/vkd3d-proton diff v3.1 HEAD > patches/vkd3d-proton-vgpu.patch
+  git -C upstream/vkd3d-proton/subprojects/dxil-spirv diff > patches/vkd3d-proton-dxil-spirv.patch  # submodule, kept uncommitted
   git -C upstream/clvk diff 5aa061c HEAD > patches/clvk-vgpu.patch
   ```
 
