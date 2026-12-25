@@ -44,6 +44,11 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   (then every second) re-reads its feedback slot past the CPU cache and asks the host; if the host reports the
   fence or counter signalled, the slot is repaired and an error is logged (`VN_VGPU_STALL_LOG=<file>` logs every
   check).
+- **DirectML through ONNX Runtime aborted (clpeak 3.1.1 `--onnx`), and the host's render server crashed.**
+  vkd3d-proton 3.1 translates the DXIL `UDiv` operation (quotient and remainder) into calls of a helper built for
+  the result structure instead of the operand type; the SPIR-V is invalid and the host's Intel driver crashed
+  compiling it, after which the guest process aborted on the dead ring. `patches/vkd3d-proton-dxil-spirv.patch`
+  carries the fix dxil-spirv has upstream; `build/package_fixed.sh` now rebuilds vkd3d-proton.
 - `install.ps1` restarts an adapter the boot guard left at Code 37, warns when the host has no working Vulkan
   driver, and warns when the host GPU's memory cannot be read coherently (`tools\vgpuvram.exe`).
 
@@ -52,9 +57,8 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   host-visible memory.
 - `virsh screenshot` (QMP `screendump`) reports "no surface" while the driver scans out: QEMU cannot dump a GL
   scanout. Use the SPICE viewer or a guest-side capture.
-- Open, seen on the Arc iGPU host with and without the patched host driver: clpeak 3.1.1's ONNX/DirectML test aborts
-  in the Vulkan driver at start-up (the host renderer rejects a command; the suite's `dmltest` passes), and
-  PassMark 12 "Space Battle" (Unity 6, Direct3D 12) stops with a device error.
+- Open, seen on the Arc iGPU host with and without the patched host driver: PassMark 12 "Space Battle" (Unity 6,
+  Direct3D 12) stops with a device error.
 - Open, same host: about once in several GravityMark Vulkan runs one fence signal is not seen by the guest although
   the host reports the fence signalled and logs no error. The wait check above repairs it; the cause is not known.
 
