@@ -63,6 +63,8 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   scanout. Use the SPICE viewer or a guest-side capture.
 - Direct3D 12 reports programmable sample positions tier 1 without implementing them: `SetSamplePositions` has
   no effect and rendering uses the standard positions (see the Space Battle fix above).
+- Open, same host: clpeak 3.1.1 crashed once at the start of its DirectML section (access violation in
+  vkd3d-proton's DXIL bitcode reader, `LLVMBC::BitcodeReader::decodeAbbrevParam`); 19 further starts passed.
 - Open, same host: about once in several GravityMark Vulkan runs one fence signal is not seen by the guest although
   the host reports the fence signalled and logs no error. The wait check above repairs it; the cause is not known.
 
