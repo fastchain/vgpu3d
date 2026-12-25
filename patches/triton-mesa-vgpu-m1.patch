@@ -128,7 +128,7 @@ index f012201..582dd86 100644
          ID3D11DeviceContext1_Flush(p->pCtx1);
      /* Tear down the present kernel context before the device goes away, under
 diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton/tritonDDI12.c
-index bae8e4f..72c5f5f 100644
+index bae8e4f..eb38ddf 100644
 --- a/src/virtio/neptune/triton/tritonDDI12.c
 +++ b/src/virtio/neptune/triton/tritonDDI12.c
 @@ -250,6 +250,30 @@ triton12CpuVisibleTextures(PTRITON12_ADAPTER pAdapter)
@@ -162,7 +162,34 @@ index bae8e4f..72c5f5f 100644
  #define HC12(bit) ((hc->have & TRITON_HC12_##bit) != 0)
  #define CAP12_HOST(name, lv, bit, hv) \
      TRITON_CAP_HOST("d3d12", name, lv, HC12(bit), hv)
-@@ -589,9 +613,14 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -501,9 +525,24 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+         if (OPT12_AT(0027)) {
+             D3D12DDI_D3D12_OPTIONS_DATA_0027 *o =
+                 (D3D12DDI_D3D12_OPTIONS_DATA_0027 *)pArgs->pData;
+-            CAP12_HOST("OPTIONS.ProgrammableSamplePositionsTier",
++            /* vgpu: the runtime ties more than SetSamplePositions to this
++             * tier: on NOT_SUPPORTED it rejects a render-pass resolve
++             * with a source rectangle (BeginRenderPass, ENDING_ACCESS_
++             * RESOLVE) and the device is lost.  Unity 6 always passes one,
++             * every hardware driver reports tier 1 or higher, and the
++             * runtime lowers such a resolve to ResolveSubresourceRegion,
++             * which the host has.  vkd3d-proton always reports NOT_
++             * SUPPORTED, so claim tier 1; SetSamplePositions itself is
++             * forwarded and the host ignores it (standard positions). */
++            CAP12_TODO("OPTIONS.ProgrammableSamplePositionsTier",
+                        o->ProgrammableSamplePositionsTier, OPTIONS2,
+-                       hc->options2.ProgrammableSamplePositionsTier);
++                       hc->options2.ProgrammableSamplePositionsTier,
++                       hc->options2.ProgrammableSamplePositionsTier >
++                             D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1
++                          ? (D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER)
++                               hc->options2.ProgrammableSamplePositionsTier
++                          : D3D12DDI_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1,
++                       "region resolves need tier 1; host has no programmable positions");
+         }
+         if (OPT12_AT(0031)) {
+             D3D12DDI_D3D12_OPTIONS_DATA_0031 *o =
+@@ -589,9 +628,14 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
          if (OPT12_AT(0054)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0054 *o =
                  (D3D12DDI_D3D12_OPTIONS_DATA_0054 *)pArgs->pData;
@@ -180,7 +207,7 @@ index bae8e4f..72c5f5f 100644
          }
          if (OPT12_AT(0062)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0062 *o =
-@@ -932,6 +961,34 @@ static const UINT8 s_msaa12Never[192] = {
+@@ -932,6 +976,34 @@ static const UINT8 s_msaa12Never[192] = {
      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
  };
  
@@ -215,7 +242,7 @@ index bae8e4f..72c5f5f 100644
  static UINT
  t12MsaaQuality(PTRITON12_DEVICE p, DXGI_FORMAT Format, UINT SampleCount)
  {
-@@ -941,6 +998,18 @@ t12MsaaQuality(PTRITON12_DEVICE p, DXGI_FORMAT Format, UINT SampleCount)
+@@ -941,6 +1013,18 @@ t12MsaaQuality(PTRITON12_DEVICE p, DXGI_FORMAT Format, UINT SampleCount)
              return (UINT)e;
      }
  
@@ -234,7 +261,7 @@ index bae8e4f..72c5f5f 100644
      /* Gate by the runtime's static NEVER-MSAA class (s_msaa12Never above),
       * EXCEPT the typeless family parents: the cast-set walk uses the
       * TYPELESS format as the root whose quality ladder every claiming
-@@ -1108,6 +1177,7 @@ triton12CheckFormatSupport(D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format,
+@@ -1108,6 +1192,7 @@ triton12CheckFormatSupport(D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format,
      }
  
      *pOut = caps;
@@ -242,7 +269,7 @@ index bae8e4f..72c5f5f 100644
      /* Cache only host answers: a FAILED query is either a transport
       * fault (DEVICE_REMOVED) or the host's per-format rejection, and
       * the XR_BIAS NOT_SUPPORTED answer derived from the latter is cheap
-@@ -1133,6 +1203,7 @@ triton12CheckMultisampleQualityLevels(D3D12DDI_HDEVICE hDevice,
+@@ -1133,6 +1218,7 @@ triton12CheckMultisampleQualityLevels(D3D12DDI_HDEVICE hDevice,
      if (Flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE)
          return; /* no multisampled reserved resources */
      *pNumQualityLevels = t12MsaaQuality(p, Format, SampleCount);

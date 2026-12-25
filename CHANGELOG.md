@@ -49,6 +49,10 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   the result structure instead of the operand type; the SPIR-V is invalid and the host's Intel driver crashed
   compiling it, after which the guest process aborted on the dead ring. `patches/vkd3d-proton-dxil-spirv.patch`
   carries the fix dxil-spirv has upstream; `build/package_fixed.sh` now rebuilds vkd3d-proton.
+- **PassMark 12 "Space Battle" (Unity 6, Direct3D 12) stopped with "Device failed error (80004005)".** Unity ends
+  its render pass with a multisample resolve that has a source rectangle; the D3D12 runtime rejects that on a
+  device that reports no programmable sample positions, which is what vkd3d-proton reports. The driver now reports
+  tier 1. Arc iGPU: 14.0 fps.
 - `install.ps1` restarts an adapter the boot guard left at Code 37, warns when the host has no working Vulkan
   driver, and warns when the host GPU's memory cannot be read coherently (`tools\vgpuvram.exe`).
 
@@ -57,8 +61,8 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   host-visible memory.
 - `virsh screenshot` (QMP `screendump`) reports "no surface" while the driver scans out: QEMU cannot dump a GL
   scanout. Use the SPICE viewer or a guest-side capture.
-- Open, seen on the Arc iGPU host with and without the patched host driver: PassMark 12 "Space Battle" (Unity 6,
-  Direct3D 12) stops with a device error.
+- Direct3D 12 reports programmable sample positions tier 1 without implementing them: `SetSamplePositions` has
+  no effect and rendering uses the standard positions (see the Space Battle fix above).
 - Open, same host: about once in several GravityMark Vulkan runs one fence signal is not seen by the guest although
   the host reports the fence signalled and logs no error. The wait check above repairs it; the cause is not known.
 
