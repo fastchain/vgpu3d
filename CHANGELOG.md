@@ -43,8 +43,12 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   scanout. Use the SPICE viewer or a guest-side capture.
 - Open, seen on the Arc iGPU host with and without the patched host driver: clpeak 3.1.1's ONNX/DirectML test aborts
   in the Vulkan driver at start-up (the host renderer rejects a command; the suite's `dmltest` passes), and
-  PassMark 12 "Space Battle" (Unity 6, Direct3D 12) stops with a device error. GravityMark Vulkan in a window
-  hung once in four runs.
+  PassMark 12 "Space Battle" (Unity 6, Direct3D 12) stops with a device error.
+- Open, same host, 2026-12-24 (build 1.0.26358.39523, suite 27 of 27, scores as before or slightly higher):
+  GravityMark Vulkan hung in 3 of 6 runs (window and fullscreen). GravityMark Direct3D 12 in a window ended with a
+  black result image in 3 of 5 runs (the run then takes 200 s instead of 177 s), and with the build before the
+  write-combined-only streaming copies it also crashed in the Vulkan driver while the host logged
+  `vkQueueSubmit2 resulted in CS error`. The day before the same test passed four times.
 
 ## 1.0.26340.12530 (2026-12-06)
 
