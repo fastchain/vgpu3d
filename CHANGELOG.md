@@ -33,6 +33,17 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
   blocking the Venus render server: the adapter now fails to start with an error instead.
 - **Installer did not continue after the test-signing reboot**: the RunOnce entry pointed at `sysnative`, which
   64-bit processes cannot resolve. Silent installs now exit 3010 when a reboot is needed.
+- **Intel hosts: GravityMark Vulkan hung, GravityMark Direct3D 12 ended with a black result image or crashed in
+  the Vulkan driver** (host log: `vkQueueSubmit2 resulted in CS error`; host kernel: `Fence expiration time out`,
+  sometimes `GPU HANG`). Venus copies query results into its feedback buffer with
+  `VK_QUERY_RESULT_WAIT_BIT`, which ANV turns into a GPU-side wait on the query's availability; for some
+  pipeline-statistics queries that wait never ended, and i915 cancelled the job after 20 s and later banned the
+  context. On an ANV host the copy is now recorded without the wait bit. Build 1.0.26359.44143: 13 GravityMark
+  runs (Vulkan, Direct3D 12, OpenGL, Direct3D 11; window and 4K fullscreen) without a host kernel event.
+- **Fence and semaphore waits recover when feedback does not arrive.** A wait that has made no progress for 250 ms
+  (then every second) re-reads its feedback slot past the CPU cache and asks the host; if the host reports the
+  fence or counter signalled, the slot is repaired and an error is logged (`VN_VGPU_STALL_LOG=<file>` logs every
+  check).
 - `install.ps1` restarts an adapter the boot guard left at Code 37, warns when the host has no working Vulkan
   driver, and warns when the host GPU's memory cannot be read coherently (`tools\vgpuvram.exe`).
 
@@ -44,11 +55,8 @@ Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
 - Open, seen on the Arc iGPU host with and without the patched host driver: clpeak 3.1.1's ONNX/DirectML test aborts
   in the Vulkan driver at start-up (the host renderer rejects a command; the suite's `dmltest` passes), and
   PassMark 12 "Space Battle" (Unity 6, Direct3D 12) stops with a device error.
-- Open, same host, 2026-12-24 (build 1.0.26358.39523, suite 27 of 27, scores as before or slightly higher):
-  GravityMark Vulkan hung in 3 of 6 runs (window and fullscreen). GravityMark Direct3D 12 in a window ended with a
-  black result image in 3 of 5 runs (the run then takes 200 s instead of 177 s), and with the build before the
-  write-combined-only streaming copies it also crashed in the Vulkan driver while the host logged
-  `vkQueueSubmit2 resulted in CS error`. The day before the same test passed four times.
+- Open, same host: about once in several GravityMark Vulkan runs one fence signal is not seen by the guest although
+  the host reports the fence signalled and logs no error. The wait check above repairs it; the cause is not known.
 
 ## 1.0.26340.12530 (2026-12-06)
 
