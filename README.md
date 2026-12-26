@@ -115,6 +115,31 @@ Host: NVIDIA **RTX 4090**, Linux, QEMU 11.1. Guest: Windows 11 Pro, 12 vCPUs. Wi
 | **clpeak** (OpenCL via clvk) | OpenCL 3.0 | 62–68 TFLOPS fp32, up to 67 TFLOPS fp16, ~600–690 GB/s global memory |
 | DirectML element-wise add, 65536 floats | DirectML | passes (1.1 ms) |
 
+**Intel integrated GPU.** Host: Intel **Arc Graphics** (Meteor Lake, Core Ultra 9 185H laptop), Linux, QEMU 11.1,
+Mesa ANV with the host patch from [docs/SETUP.md §2.4](docs/SETUP.md#24-intel-hosts-meteor-lake-and-later-cpu-coherent-gpu-memory).
+Guest: Windows 11 LTSC 2024, 1920×1200 desktop, display awake. Build 1.0.26359.45520, one run each on an
+otherwise idle host.
+
+| Benchmark | API | Result |
+|---|---|---|
+| **GravityMark 1.89**, 1920×1080 window | Direct3D 12 | 4327 (~26 fps) |
+| | Vulkan | 4851 (~29 fps) |
+| | OpenGL | **5020** (~30 fps) |
+| | Direct3D 11 | 3336 (~20 fps) |
+| **GravityMark 1.89**, 3840×2160 exclusive fullscreen | D3D12 / Vulkan / OpenGL / D3D11 | 2653 / 2959 / 2957 / 2405 (16 / 18 / 18 / 14 fps) |
+| **Unigine Superposition 1.1**, 1080p | Direct3D 11 / OpenGL | 13.1 / 15.6 fps (score 1746 / 2088) |
+| **Unigine Heaven 4.0**, 1080p window | Direct3D 11 / OpenGL | 27.4 / 29.9 fps |
+| **Unigine Heaven 4.0**, exclusive fullscreen | Direct3D 11, 3840×2160 / 1920×1080 | 10.5 / 53.1 fps |
+| **Unigine Valley 1.0**, 1080p window | OpenGL | 23.8 fps |
+| **FurMark 2**, 1080p preset | Vulkan / OpenGL | 1419 (~23 fps) / 1315 (~21 fps) |
+| **PassMark 12** 3D Mark | Direct3D 12 | **4268** (Space Battle 14.0, Mandelbrot 15.9, N-Body Gravity 20.0 fps) |
+| **clpeak** (OpenCL via clvk) | OpenCL 3.0 | 2.6–4.6 TFLOPS fp32, 9.2 TFLOPS fp16, ~66 GB/s global memory |
+
+Scores of the same build moved by up to 10 % between runs, and by far more when anything else used the host GPU
+or the laptop throttled. With the stock host driver instead of the patched one, GPU-heavy scenes are much slower
+(GravityMark Vulkan 2.5 instead of 30 fps). clpeak's DirectML section sometimes crashes at start-up on this host
+(see CHANGELOG.md).
+
 **Versus the CPU (no driver, Microsoft Basic Display + WARP):**
 
 | | vgpu3d | CPU only |
@@ -126,7 +151,7 @@ Host: NVIDIA **RTX 4090**, Linux, QEMU 11.1. Guest: Windows 11 Pro, 12 vCPUs. Wi
 > Every frame crosses the VM boundary and goes through D3D/GL → Vulkan translation, so light scenes
 > are CPU-bound and higher desktop resolutions cost more. Heavy GPU scenes scale with the host card.
 >
-> **How to read the table.** The 3DMark and FurMark rows were measured on 1.0.26340.12530 with the guest display
+> **How to read the NVIDIA table.** The 3DMark and FurMark rows were measured on 1.0.26340.12530 with the guest display
 > awake (3840×2160 desktop unless noted). The other rows are from the November releases and were not taken under
 > controlled display conditions: when Windows has turned the guest display off (after 5 idle minutes), windowed
 > apps score far higher (GravityMark Direct3D 11: 8165 with the display on, 30230 with it asleep), so compare
