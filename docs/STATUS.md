@@ -980,3 +980,33 @@ Benchmark scripts: tools/fusion-bench/bench.sh load|check|orbit (MCP tunnelled o
     `bench-release.ps1` now wakes the display before every run. The README keeps the old rows with a note and
     has new Steel Nomad, Solar Bay and FurMark numbers (display awake). Re-measuring the whole table at a fixed
     state is open.
+
+### Release 1.0.26360.2142: Intel host support (2026-12-26)
+- Branch `intel-host-fixes` merged: host-memory coherency probe in Venus, write-combined blob mappings
+  (`VIOGPU_BLOB_FLAG_MAP_WC`), flush fallback, optional host ANV patch (`tools/host/build-anv.sh`), adapter lookup
+  through `D3DKMTEnumAdapters2` (Vulkan from session 0), `HWInit` fix when the host renderer is down, installer
+  RunOnce / exit 3010, vkd3d-proton dxil-spirv `UDiv` fix, D3D12 sample positions tier 1. Details and the Arc
+  iGPU results (builds 1.0.26359.x) are in CHANGELOG.md.
+- NVIDIA check of the branch (RTX 4090, 3840x2160 desktop, display awake). First pass looked like GravityMark
+  Direct3D 11 -6 %; interleaved A/B runs (release 7386 / 7229 / 7375 / 7769, branch 7533 / 7765 / 7218 / 7090)
+  showed no difference: the gap was VM state (Windows Update had been running).
+- One real cost found and removed: the streaming-load (MOVNTDQA) present copies were used on every host. They
+  only pay off when the source is write-combined; on cached memory the blt-source copy took 1.4 ms per 1080p
+  frame against 1.1 ms for the plain copy. Now Venus publishes `VGPU_HOST_MEMORY=write-combined` for the UMD,
+  the KMD sets its flag when a `MAP_WC` blob is mapped, `CpuBltTo` is a plain `RtlCopyMemory` again (both sides
+  are cached guest pages), and the Mesa WSI GDI path streams only from an uncached source.
+- Release build 1.0.26360.2142 (`package_kmd3d.sh release`, vkd3d-proton rebuilt 64- and 32-bit): silent install
+  exit 0, adapter OK, no DWM errors, suite 27 of 27, `vgpuvram`: `host vendor=0x10de memory=coherent`.
+  GravityMark 1080p window D3D12 26697, Vulkan 19259, OpenGL 14876, D3D11 8373; 3840x2160 fullscreen 11129 /
+  5415 / 4761 / 3981. FurMark 2 Vulkan 7360, OpenGL 6343. Heaven window D3D11 71.2, OpenGL 59.7 fps; fullscreen
+  D3D11 1920x1080 72.8, 3840x2160 63.6 fps. Valley OpenGL 93.9 fps. Superposition D3D11 7297 (min 22.6 fps),
+  OpenGL 10077. clpeak ran. 1.0.26340.12530 two days earlier, same conditions: GravityMark D3D11 7229-8011,
+  D3D12 25513, Vulkan 18634, OpenGL 14303; FurMark Vulkan 7093-8197, OpenGL 6039 / 6072; Heaven 69.4 / 57.2;
+  Valley 77.1; Superposition D3D11 7230-8274.
+- Build notes: `package_kmd3d.sh` builds vkd3d-proton only when its DLL is missing, so run `build_vkd3d.sh 64`
+  and `32` before packaging (needs `widl` from mingw-w64-tools); a first package silently carried the old DLL.
+  `suite.ps1` does not wake the guest display: with it asleep the four d3d9test window runs fail (30 fps,
+  wallpaper inside the window), so wake it first as `bench-release.ps1` does.
+- Not tested with this build: the Intel code paths (no Intel host here), 3DMark, Fusion. PassMark 11.1 3D timed
+  out with a black screen and no result on this VM, on 1.0.26340.12530 as well, so it says nothing about the
+  build; the PassMark 12 Space Battle fix was verified only on the Arc host.

@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased: Intel hosts (fixes on top of 1.0.26340.12530)
+## 1.0.26360.2142 (2026-12-26)
+
+Installer: `vgpu3d-setup-1.0.26360.2142.exe`. Intel host support (Meteor Lake and later, Mesa ANV), on top of
+1.0.26340.12530.
 
 Found and fixed while bringing the driver up on an Intel Arc iGPU (Meteor Lake, Mesa ANV 26.2, QEMU 11.1.3,
 Windows 11 LTSC 2024). The regression suite passes 27 of 27 on that host.
@@ -72,6 +75,13 @@ an otherwise idle host, no host kernel event during the run:
 Heaven Direct3D 11 fullscreen: 53.1 fps at 1080p, 10.5 fps at 4K. PassMark 12 3D Mark: 4268 (Space Battle 14.0,
 Mandelbrot 15.9, N-Body Gravity 20.0 fps). Scores of the same build moved by up to 10 % between runs
 (GravityMark 4K Vulkan 2908 to 3373), and by far more when anything else used the host GPU.
+
+Build 1.0.26360.2142 on the NVIDIA RTX 4090 host (3840x2160 desktop, display awake): regression suite 27 of 27,
+`vgpuvram` reports `host vendor=0x10de memory=coherent`. GravityMark 1080p window Direct3D 12 / Vulkan / OpenGL /
+Direct3D 11: 26697 / 19259 / 14876 / 8373; 4K fullscreen 11129 / 5415 / 4761 / 3981. FurMark 2 Vulkan 7360,
+OpenGL 6343. Heaven Direct3D 11 71.2, OpenGL 59.7 fps; Valley OpenGL 93.9 fps. Superposition Direct3D 11 7297,
+OpenGL 10077. All within run-to-run noise (about 5 %) of 1.0.26340.12530 measured two days earlier. This build
+was not run on the Intel host; the Intel numbers above are from 1.0.26359.45520.
 
 ### Known limitations
 - On Intel hosts CPU readbacks of GPU memory (D3D11 `Map(READ)`, screenshots) are slower than on hosts with cached
