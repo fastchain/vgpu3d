@@ -16,7 +16,7 @@ fi
 [ -f $R/out/$VK/${VK}_d3d12core.dll ] || $R/build/build_vkd3d.sh ${1:-64}
 mkdir -p $O $P
 CC=$T-gcc-posix
-CFLAGS="-O2 -g -std=gnu11 -DWIN32_LEAN_AND_MEAN -DCOBJMACROS -DVGPU_DXVK_INPROC -I$R/out/winddk -include vgpu_mingw_ddk.h -include stddef.h
+CFLAGS="-O2 -g -std=gnu11 -DWIN32_LEAN_AND_MEAN -DCOBJMACROS -DVGPU_DXVK_INPROC -DD3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENTS_COMPONENTS=32 -I$R/out/winddk -include vgpu_mingw_ddk.h -include stddef.h
         -I$N/triton -I$N -I$M/src -I$M/include -I$M/src/util -I$M/src/virtio -Wno-unused-function"
 objs=()
 for f in tritonDDI tritonResource tritonView tritonState tritonShader tritonDxbc tritonQuery \

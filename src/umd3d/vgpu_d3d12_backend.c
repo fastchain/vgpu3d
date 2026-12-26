@@ -15,6 +15,7 @@
 #include "triton12.h"
 #include "triton_log.h"
 #include "vgpu_blt.h"
+#include "vgpu_wc_copy.h"
 
 struct npt_ring;
 
@@ -292,7 +293,7 @@ vgpu_blt12_fill(struct vgpu_blt12 *b, UINT slot)
       if (lock.pData && mapped) {
          const BYTE *s = mapped + b->footprint.Offset;
          for (UINT y = 0; y < b->height; y++)
-            memcpy((BYTE *)lock.pData + (SIZE_T)y * rowBytes, s + (SIZE_T)y * fp->RowPitch, rowBytes);
+            vgpu_copy_from_gpu((BYTE *)lock.pData + (SIZE_T)y * rowBytes, s + (SIZE_T)y * fp->RowPitch, rowBytes);
       } else {
          hr = E_FAIL;
       }

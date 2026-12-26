@@ -3410,18 +3410,31 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
         {
             PGPU_VBUFFER vbuf = NULL;
 
-            ctrlQueue.AskCapsetInfo(&vbuf, i);
+            // AskCapsetInfo leaves vbuf NULL when the host never answers -- e.g. QEMU's virgl
+            // renderer failed to initialise ("virgl could not be initialized"), after which the
+            // device stops processing commands.  Fail the start cleanly instead of dereferencing
+            // NULL here (bugcheck 0x7E in HWInit).
+            if (!ctrlQueue.AskCapsetInfo(&vbuf, i) || vbuf == NULL)
+            {
+                DbgPrint(TRACE_LEVEL_FATAL,
+                         ("%s host did not answer GET_CAPSET_INFO %d: is the host 3D renderer running?\n",
+                          __FUNCTION__, i));
+                status = STATUS_IO_DEVICE_ERROR;
+                break;
+            }
             PGPU_RESP_CAPSET_INFO resp = (PGPU_RESP_CAPSET_INFO)vbuf->resp_buf;
 
             if (!resp)
             {
                 DbgPrint(TRACE_LEVEL_FATAL, ("%s Failed to get info for capset %d", __FUNCTION__, i));
+                ctrlQueue.ReleaseBuffer(vbuf);
                 continue;
             }
 
             ULONG capset_id = resp->capset_id;
             if (capset_id > 63 || capset_id <= 0)
             {
+                ctrlQueue.ReleaseBuffer(vbuf);
                 continue; // Invalid capset id, capsets ids are in range from 1 to 63 per specification
             }
             m_capsetInfos[capset_id].id = capset_id;
@@ -3434,6 +3447,11 @@ NTSTATUS VioGpuAdapter::HWInit(PCM_RESOURCE_LIST pResList)
                       capset_id,
                       resp->capset_max_size,
                       resp->capset_max_version));
+            ctrlQueue.ReleaseBuffer(vbuf);
+        }
+        if (!NT_SUCCESS(status))
+        {
+            break;
         }
 
     } while (0);

@@ -30,7 +30,7 @@ for l in $O/*.log; do
 done
 [ $fail = 1 ] && { echo "COMPILE FAILED"; exit 1; }
 echo "compiled $(ls $O/*.obj | wc -l) objects"
-lld-link /nologo /driver /subsystem:native,10.0 /tsaware:no /entry:DriverEntry /nodefaultlib /machine:x64 /debug /pdb:$O/viogpu3d.pdb \
+lld-link-19 /nologo /driver /subsystem:native,10.0 /tsaware:no /entry:DriverEntry /nodefaultlib /machine:x64 /debug /pdb:$O/viogpu3d.pdb \
   /section:INIT,erd /section:.text,erp /section:.rdata,rp /section:.data,rwp /section:.pdata,rp /merge:.retplne=.rdata /opt:ref /opt:icf /align:4096 /base:0x10000 /release /out:$O/viogpu3d.sys $O/*.obj \
   -libpath:$T/wdk/c/Lib/10.0.26100.0/km/x64 ntoskrnl.lib hal.lib wmilib.lib displib.lib wdmsec.lib bufferoverflowfastfailk.lib 2>&1 | head -40
 ls -la $O/viogpu3d.sys $O/viogpu3d.pdb 2>/dev/null

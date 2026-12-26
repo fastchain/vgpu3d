@@ -21,6 +21,7 @@
 #include "npt_env.h"
 #include "virtio-gpu/virgl_hw.h"
 #include "vgpu_blt.h"
+#include "vgpu_wc_copy.h"
 #include <vulkan/vulkan.h>
 
 static HMODULE g_self;
@@ -1543,10 +1544,13 @@ vgpuBltSource(PTRITON_DEVICE pD, PTRITON_RESOURCE src, BOOL *pAsync)
       for (UINT y = 0; y < d.Height; y++) {
          const uint8_t *s = (const uint8_t *)m.pData + (SIZE_T)y * m.RowPitch;
          uint8_t *t = (uint8_t *)lock.pData + (SIZE_T)y * row;
-         if (!swizzle) {
-            memcpy(t, s, row);
-         } else {
-            const uint32_t *s32 = (const uint32_t *)s;
+         /* s is a mapped host texture: uncached on Intel hosts, so read it once with the
+          * streaming copy and swizzle in the (cached) destination; one pass everywhere else */
+         const bool two_pass = swizzle && vgpu_gpu_memory_uncached();
+         if (!swizzle || two_pass)
+            vgpu_copy_from_gpu(t, s, row);
+         if (swizzle) {
+            const uint32_t *s32 = two_pass ? (const uint32_t *)t : (const uint32_t *)s;
             uint32_t *t32 = (uint32_t *)t;
             for (UINT x = 0; x < d.Width; x++) {
                const uint32_t p = s32[x]; /* RGBA in memory -> BGRA */

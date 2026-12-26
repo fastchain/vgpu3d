@@ -239,6 +239,7 @@ void VioGpuCommand::Run()
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s\n", __FUNCTION__));
+    VGT("RUN  f=%u body=%u mf=%d", m_FenceId, (unsigned)(m_pEnd - m_pCommand), m_MFenceKva != NULL);
 
     if (m_NullRendering)
     {
@@ -795,7 +796,9 @@ void VioGpuCommand::NotifyCompletion()
     // ReportDmaCompleted runs the watermark check/advance and the interrupt
     // raise atomically under the interrupt lock, which is what makes them
     // mutually exclusive with the preempt ack.
-    if (!m_pAdapter->ReportDmaCompleted(m_FenceId, m_NodeOrdinal, m_EngineOrdinal))
+    BOOLEAN vgRaised = m_pAdapter->ReportDmaCompleted(m_FenceId, m_NodeOrdinal, m_EngineOrdinal);
+    VGT("DONE f=%u node=%u raised=%d wm=%d", m_FenceId, m_NodeOrdinal, vgRaised, m_pAdapter->m_LastCompletedFenceId);
+    if (!vgRaised)
     {
         DbgPrint(TRACE_LEVEL_WARNING,
                  ("<---> %s SKIP fence_id=%d (duplicate/regressing or preempt-acked)\n",
@@ -1235,6 +1238,7 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
     }
 
     cmd->PrepareSubmitVirtual(pSubmitCommand);
+    VGT("SUBV f=%u node=%u ctx=%p priv=%u", pSubmitCommand->SubmissionFenceId, pSubmitCommand->NodeOrdinal, pSubmitCommand->hContext, pSubmitCommand->DmaBufferPrivateDataSize);
     InterlockedExchange(&m_pAdapter->m_LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
     QueueSubmitted(cmd);
 
