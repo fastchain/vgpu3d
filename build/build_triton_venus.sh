@@ -18,7 +18,7 @@ I=$R/toolchain/wdk/c/Include/10.0.26100.0
 mkdir -p $W
 for h in d3d10TokenizedProgramFormat.hpp d3d11TokenizedProgramFormat.hpp d3d12TokenizedProgramFormat.hpp \
          d3d10umddi.h d3dkmddi.h d3dkmdt.h d3dumddi.h dxgiddi.h dxmini.h; do
-  [ -f $W/$h ] || cp "$(find $I -iname $h | head -1)" $W/$h
+  [ -f $W/$h ] || cp "$(find $I $R/toolchain/sdk/c/Include/10.0.26100.0 -iname $h | head -1)" $W/$h
 done
 for h in d3dkmthk.h d3dukmdt.h; do [ -f $W/$h ] || cp $R/toolchain/sdk/c/Include/10.0.26100.0/shared/$h $W/; done
 [ -f $W/vgpu_mingw_ddk.h ] || printf '/* vgpu: SAL annotations used by the WDK DDI headers that MinGW lacks. Force-included. */\n#pragma once\n#include <sal.h>\n#ifndef _Maybenull_\n#define _Maybenull_\n#endif\n' > $W/vgpu_mingw_ddk.h

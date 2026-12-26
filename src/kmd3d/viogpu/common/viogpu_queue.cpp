@@ -687,7 +687,8 @@ bool CtrlQueue::CreateResourceBlob(UINT res_id, UINT ctx_id, VIOGPU_RESOURCE_BLO
     cmd->hdr.fence_id = InterlockedIncrement64(&m_FenceIdr/*[ring_idx]*/);
     cmd->resource_id = res_id;
     cmd->blob_mem = options->blob_mem;
-    cmd->blob_flags = options->blob_flags;
+    // guest-private placement hint: the host only knows the virtio-gpu flags
+    cmd->blob_flags = options->blob_flags & ~(ULONG)VIOGPU_BLOB_FLAG_MAP_WC;
     cmd->blob_id = options->blob_id;
     cmd->size = size;
 

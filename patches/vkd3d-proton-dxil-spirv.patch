@@ -1,0 +1,14 @@
+diff --git a/opcodes/dxil/dxil_arithmetic.cpp b/opcodes/dxil/dxil_arithmetic.cpp
+index 6148d75..1440b97 100644
+--- a/opcodes/dxil/dxil_arithmetic.cpp
++++ b/opcodes/dxil/dxil_arithmetic.cpp
+@@ -572,7 +572,8 @@ bool emit_dxbc_udiv_instruction(Converter::Impl &impl, const llvm::CallInst *ins
+ 	spv::Id id0 = impl.get_id_for_value(instruction->getOperand(1));
+ 	spv::Id id1 = impl.get_id_for_value(instruction->getOperand(2));
+ 
+-	spv::Id type_id = impl.get_type_id(instruction->getType());
++	// The call returns { quotient, remainder }; the helpers work on the operand type.
++	spv::Id type_id = impl.get_type_id(instruction->getOperand(1)->getType());
+ 	spv::Id quot_id = impl.spirv_module.get_helper_call_id(HelperCall::UDiv, type_id);
+ 	spv::Id rem_id = impl.spirv_module.get_helper_call_id(HelperCall::UMod, type_id);
+ 

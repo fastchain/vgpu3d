@@ -4,6 +4,7 @@
 #include "baseobj.h"
 #include "edid.h"
 #include "trace.h"
+#include "vgpu_wc_copy.h"
 
 static const LONGLONG kVsyncPeriodFallback100ns = 166666LL; // 60 Hz
 
@@ -1968,7 +1969,8 @@ NTSTATUS VioGpuVidPN::PresentToFrameBuffer(_Inout_ VIOGPU_FB_PRESENT_REQ *pReq)
         ProbeForRead((PVOID)pSrc, (SIZE_T)pReq->Pitch * (height - 1) + (SIZE_T)width * 4, 1);
         for (UINT row = 0; row < height; row++)
         {
-            RtlCopyMemory(pBox + (SIZE_T)row * dstPitch, pSrc + (SIZE_T)row * pReq->Pitch, (SIZE_T)width * 4);
+            // pSrc is the presenting process's mapping of host GPU memory (uncached on Intel hosts).
+            VgpuCopyFromGpu(pBox + (SIZE_T)row * dstPitch, pSrc + (SIZE_T)row * pReq->Pitch, (SIZE_T)width * 4);
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -2845,6 +2847,7 @@ void VioGpuVidPN::Flip()
 {
     TryPromoteFlip();
     m_pAdapter->NoteVsync();
+    { static LONG vgN = 0; LONG n = InterlockedIncrement(&vgN); if ((n % 60) == 1) VGT("VSYNC n=%d", n); }
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_CRTC_VSYNC;
@@ -2910,6 +2913,7 @@ void VioGpuVidPN::FlipThread(void *ctx)
     // any time-sharing workload thread but still yields to DPCs and other
     // realtime work.
     KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);
+    VGT("FLIPTHREAD start");
 
     // Force the first loop iteration to program the timer (the thread can be
     // restarted after ReleasePostDisplayOwnership, and the previous run
@@ -2939,7 +2943,8 @@ void VioGpuVidPN::FlipThread(void *ctx)
         if (period100ns != vidpn->m_vsyncTimerPeriod100ns)
         {
             vidpn->m_vsyncTimerPeriod100ns = period100ns;
-            ExSetTimer(vidpn->m_vsyncTimer, -period100ns, period100ns, NULL);
+            BOOLEAN vgWas = ExSetTimer(vidpn->m_vsyncTimer, -period100ns, period100ns, NULL);
+            VGT("VTIMER set period=%lld was=%d timer=%p", period100ns, vgWas, vidpn->m_vsyncTimer);
         }
 
         // Timer tick -> Flip() (vsync interrupt + promote).  Fence-retire
@@ -2956,6 +2961,7 @@ void VioGpuVidPN::FlipThread(void *ctx)
                                                  FALSE,
                                                  NULL,
                                                  NULL);
+        { static LONG vgW = 0; LONG n = InterlockedIncrement(&vgW); if (n <= 5 || (n % 200) == 0) VGT("FLIPWAKE n=%d wait=%x stop=%d", n, wait, (int)vidpn->m_shouldFlipStop); }
         if (vidpn->m_shouldFlipStop)
         {
             break;
@@ -2980,6 +2986,7 @@ VOID VioGpuVidPN::VsyncTimerCallback(PEX_TIMER Timer, PVOID Context)
 {
     UNREFERENCED_PARAMETER(Timer);
     VioGpuVidPN *vidpn = reinterpret_cast<VioGpuVidPN *>(Context);
+    { static LONG vgC = 0; LONG n = InterlockedIncrement(&vgC); if ((n % 60) == 1) VGT("VTICK n=%d", n); }
     KeSetEvent(&vidpn->m_vsyncEvent, IO_NO_INCREMENT, FALSE);
 }
 

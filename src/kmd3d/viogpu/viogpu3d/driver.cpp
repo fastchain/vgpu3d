@@ -526,6 +526,7 @@ VioGpu3DSetPowerState(_In_ VOID *pDeviceContext,
     {
         return STATUS_SUCCESS;
     }
+    VGT("POWER uid=%u state=%d action=%d", HardwareUid, (int)DevicePowerState, (int)ActionType);
     return pAdapter->SetPowerState(HardwareUid, DevicePowerState, ActionType);
 }
 
@@ -818,6 +819,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
         *slot = 0;
     }
 
+    VGT("PAGEOP op=%d", (int)pBuildPagingBuffer->Operation);
     switch (pBuildPagingBuffer->Operation)
     {
         case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
@@ -970,6 +972,7 @@ VioGpu3DBuildPagingBuffer(_In_ CONST HANDLE hAdapter, _In_ DXGKARG_BUILDPAGINGBU
                     (ULONGLONG)pBuildPagingBuffer->SignalMonitoredFence.MonitoredFenceGpuVa;
                 const UINT64 fenceVal =
                     pBuildPagingBuffer->SignalMonitoredFence.MonitoredFenceValue;
+                VGT("PAGE signal-mfence va=%llx val=%llu", fenceVa, fenceVal);
                 ULONGLONG phys = 0;
                 if (pAdapter == NULL || !pAdapter->VaShadowLookup(fenceVa, &phys))
                 {
@@ -1811,6 +1814,7 @@ VioGpu3DDdiPreemptCommand(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_PREEMPT
               __FUNCTION__, pPreemptCommand->PreemptionFenceId,
               pPreemptCommand->NodeOrdinal, pPreemptCommand->EngineOrdinal));
 
+    VGT("PREEMPT pf=%u node=%u", pPreemptCommand->PreemptionFenceId, pPreemptCommand->NodeOrdinal);
     pAdapter->ReportDmaPreempted(pPreemptCommand->PreemptionFenceId,
                                  pPreemptCommand->NodeOrdinal,
                                  pPreemptCommand->EngineOrdinal);
@@ -2038,5 +2042,30 @@ void DebugPrintFuncKdPrint(CONST char *format, ...)
 }
 #endif
 
+#endif
+#if defined(VGPU_TRACE_FENCES)
+extern "C" void VgT(const char *format, ...)
+{
+    char buf[200];
+    size_t len = 0;
+    va_list list;
+    va_start(list, format);
+    ULONGLONG t = KeQueryInterruptTime() / 1000; // 0.1 ms units
+    RtlStringCbPrintfA(buf, sizeof(buf), "@%llu ", t);
+    RtlStringCbLengthA(buf, sizeof(buf), &len);
+    RtlStringCbVPrintfA(buf + len, sizeof(buf) - len - 2, format, list);
+    RtlStringCbLengthA(buf, sizeof(buf), &len);
+    buf[len++] = '\n';
+    // Callers run at PASSIVE, DISPATCH and device IRQL: mask everything while holding the lock so a
+    // DPC or ISR on this CPU cannot re-enter and spin forever.
+    static volatile LONG lock = 0;
+    KIRQL irql;
+    KeRaiseIrql(HIGH_LEVEL, &irql);
+    while (InterlockedCompareExchange(&lock, 1, 0) != 0) { YieldProcessor(); }
+    WRITE_PORT_BUFFER_UCHAR((PUCHAR)0x3F8, (PUCHAR)buf, (ULONG)len);
+    InterlockedExchange(&lock, 0);
+    KeLowerIrql(irql);
+    va_end(list);
+}
 #endif
 #pragma code_seg(pop) // End Non-Paged Code

@@ -425,6 +425,11 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
 // inside the D3D12 runtime, which rejects an object owning no allocation with
 // E_INVALIDARG without ever consulting the driver.
 #define VIOGPU_BLOB_FLAG_RESIDENCY_ONLY   0x0010
+// Guest-private (never sent to the host): map the blob's host-visible window write-combined in the guest.
+// For host memory the GPU writes without CPU-cache coherency (Intel ANV exportable BOs are WC on the GPU
+// side): a write-back guest mapping keeps serving stale cache lines.  Needs a host that honors the guest
+// PAT (KVM on Intel: -accel kvm,honor-guest-pat=on; AMD does by default).
+#define VIOGPU_BLOB_FLAG_MAP_WC           0x0020
 #pragma pack(1)
 typedef struct _VIOGPU_RESOURCE_BLOB_OPTIONS
 {

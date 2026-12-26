@@ -45,7 +45,18 @@ function Set-VideoMemory {
     $o = & $probe 2>$null
     if ($LASTEXITCODE -eq 0 -and "$o" -match '^\s*(\d+)') { $mb = [int]$matches[1] } else { Start-Sleep 2 }
   }
-  if ($mb -le 0) { Write-Host '  no Venus device answered; skipped' -ForegroundColor Yellow; return }
+  if ($mb -le 0) {
+    Write-Host '  no Venus device answered; skipped' -ForegroundColor Yellow
+    Write-Host '  If Vulkan/Direct3D do not work: check on the HOST that a Vulkan driver is installed for the GPU' -ForegroundColor Yellow
+    Write-Host '  (vulkaninfo --summary, as the user QEMU runs as) and that the QEMU log has no "failed to initialize venus renderer".' -ForegroundColor Yellow
+    return
+  }
+  # Some Intel hosts export GPU memory that is not coherent with the CPU caches; the guest then needs
+  # either a host driver that allocates it coherent or a hypervisor that honors its PAT.
+  if ("$o" -match 'memory=stale') {
+    Write-Host '  WARNING: the host GPU writes guest-mapped memory without CPU-cache coherency and the hypervisor ignores' -ForegroundColor Red
+    Write-Host '  the guest PAT: memory the GPU writes can read back stale.  See docs/SETUP.md, "Intel hosts".' -ForegroundColor Red
+  }
   $drv = (Get-PnpDeviceProperty -InstanceId $dev.InstanceId -KeyName 'DEVPKEY_Device_Driver').Data
   $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$drv"
   $cur = (Get-ItemProperty $key -EA SilentlyContinue).VideoMemoryMB
@@ -136,6 +147,15 @@ if ($rc -eq 259) { Write-Host '  package staged; no device was updated' -Foregro
 if ($rc -ne 0 -and $rc -ne 3010) { Fail "pnputil failed ($rc)." }
 # Switching from Microsoft Basic Display leaves the adapter at Code 14 (needs restart) while pnputil returns 0.
 Start-Sleep 3
+# A tripped boot guard leaves the adapter at Code 37 (driver refused to load).  The guard was re-armed
+# above, but when the package itself did not change pnputil leaves the device alone: restart it here,
+# otherwise setup reports success while the adapter stays broken until the next reboot.
+$stuck = Get-PnpDevice -PresentOnly -EA SilentlyContinue | ? { $_.InstanceId -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.Problem -eq 'CM_PROB_FAILED_DRIVER_ENTRY' } | select -First 1
+if ($stuck) {
+  Write-Host '  adapter was held by the boot guard (Code 37); restarting it'
+  pnputil /restart-device "$($stuck.InstanceId)" | Out-Null
+  Start-Sleep 3
+}
 if (Get-PnpDevice -PresentOnly -EA SilentlyContinue | ? { $_.InstanceId -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.Problem -eq 'CM_PROB_NEED_RESTART' }) { $rc = 3010 }
 Write-Host ''
 Write-Host 'If the virtio-gpu adapter still shows the old driver, open Device Manager > Display adapters,' -ForegroundColor Yellow

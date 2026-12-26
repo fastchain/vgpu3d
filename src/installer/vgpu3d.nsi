@@ -16,6 +16,9 @@ SetCompressor /SOLID lzma
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\vgpu3d"
 ; the 64-bit tools: this installer is a 32-bit process, so System32 would redirect to SysWOW64
 !define PS '"$WINDIR\sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass'
+; the same tool as seen by 64-bit processes: RunOnce entries are started by the 64-bit shell, where
+; "sysnative" does not exist (the entry was consumed and nothing ran)
+!define PS64 '"$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass'
 
 Name "${FULLNAME}"
 OutFile "${OUTFILE}"
@@ -123,11 +126,14 @@ Section "Driver" SecDriver
   ${ElseIf} $0 == 3010
     StrCpy $FinishText "The driver is installed. Windows needs a reboot to start it."
     SetRebootFlag true
+    SetErrorLevel 3010
   ${ElseIf} $0 == 3
     ; test signing was just switched on: finish the install at the next logon
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\RunOnce" "vgpu3d-setup" `${PS} -NoExit -File "$INSTDIR\install.ps1" -PackageDir "$INSTDIR"`
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\RunOnce" "vgpu3d-setup" `${PS64} -NoExit -File "$INSTDIR\install.ps1" -PackageDir "$INSTDIR"`
     StrCpy $FinishText "Test signing has been enabled. Reboot now: the driver installation continues automatically in a console window when you log on again."
     SetRebootFlag true
+    ; silent installs: 3010 = reboot needed (documented), not 0
+    SetErrorLevel 3010
   ${Else}
     StrCpy $FinishText "Driver installation FAILED (code $0). Show details on the previous page for the messages, fix the cause and run setup again.$\r$\n$\r$\nCommon cause: Secure Boot is enabled, so test signing cannot be turned on."
     SetDetailsView show
