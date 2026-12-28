@@ -1651,19 +1651,13 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                VioGpuAllocation *allocation = AllocationBySharedKmtRef(kmtGlobal);
+                VioGpuAllocation *allocation =
+                    AllocationBySharedKmtForProcessRef(kmtGlobal, PsGetCurrentProcess());
                 if (allocation == NULL)
                 {
                     DbgPrint(TRACE_LEVEL_ERROR,
-                             ("%s RES_RESOLVE_SHARED kmt=0x%x not found\n", __FUNCTION__, kmtGlobal));
-                    return STATUS_NOT_FOUND;
-                }
-                if (!allocation->IsOpenInProcess(PsGetCurrentProcess()))
-                {
-                    DbgPrint(TRACE_LEVEL_ERROR,
-                             ("%s RES_RESOLVE_SHARED kmt=0x%x res_id=%d not open in process %p\n",
-                              __FUNCTION__, kmtGlobal, allocation->GetId(), PsGetCurrentProcess()));
-                    allocation->Release();
+                             ("%s RES_RESOLVE_SHARED kmt=0x%x not open in process %p\n",
+                              __FUNCTION__, kmtGlobal, PsGetCurrentProcess()));
                     return STATUS_ACCESS_DENIED;
                 }
                 pVioGpuEscape->ResResolveShared.ResId = allocation->GetId();
@@ -4474,22 +4468,46 @@ VioGpuAllocation *VioGpuAdapter::AllocationByResIdRef(UINT resId)
     return found;
 }
 
-VioGpuAllocation *VioGpuAdapter::AllocationBySharedKmtRef(ULONG kmtGlobal)
+VioGpuAllocation *VioGpuAdapter::AllocationBySharedKmtForProcessRef(ULONG kmtGlobal, PEPROCESS pProcess)
 {
-    VioGpuAllocation *found = NULL;
+    PAGED_CODE();
+    if (pProcess == NULL)
+    {
+        return NULL;
+    }
+    // Global KMT handle values are per-session in dxgkrnl, so multiple live
+    // shared allocations from different sessions can carry the same kmtGlobal.
+    // Collect all matching candidates under the spinlock, then check
+    // IsOpenInProcess at PASSIVE_LEVEL outside the spinlock.
+    constexpr UINT kMaxCandidates = 16;
+    VioGpuAllocation *candidates[kMaxCandidates];
+    UINT count = 0;
+
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    for (LIST_ENTRY *e = m_CookieMapList.Flink; e != &m_CookieMapList; e = e->Flink)
+    for (LIST_ENTRY *e = m_CookieMapList.Flink; e != &m_CookieMapList && count < kMaxCandidates; e = e->Flink)
     {
         ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
         if (n->allocation != NULL && n->allocation->IsShared() && n->allocation->GetId() != 0 &&
             (ULONG)n->allocation->GetBlobModifier() == kmtGlobal && n->allocation->TryAddRef())
         {
-            found = n->allocation;
-            break;
+            candidates[count++] = n->allocation;
         }
     }
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
+
+    VioGpuAllocation *found = NULL;
+    for (UINT i = 0; i < count; i++)
+    {
+        if (found == NULL && candidates[i]->IsOpenInProcess(pProcess))
+        {
+            found = candidates[i];
+        }
+        else
+        {
+            candidates[i]->Release();
+        }
+    }
     return found;
 }
 

@@ -339,7 +339,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
 
     // Returns a referenced allocation (caller Releases) or NULL.
     VioGpuAllocation *AllocationByResIdRef(UINT resId);
-    VioGpuAllocation *AllocationBySharedKmtRef(ULONG kmtGlobal);
+    VioGpuAllocation *AllocationBySharedKmtForProcessRef(ULONG kmtGlobal, PEPROCESS pProcess);
     // Resolves an escape's lookup cookie, then its D3DKMT handle, to a
     // referenced allocation (caller Releases) or NULL.  Escape payloads are
     // unvalidated and can race another process destroying the allocation.
