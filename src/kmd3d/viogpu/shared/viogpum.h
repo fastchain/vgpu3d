@@ -125,6 +125,12 @@ typedef struct _VIOGPU_ADAPTERINFO
 // destroys a private blob: the deferred destroy then runs on a System worker
 // and finds no user view it would have to keep reserved.
 #define VIOGPU_RES_UNMAP_VIEW        0x104
+// Resolve an exporter's global D3DKMT share handle to (ResId, Size) when
+// D3DKMTOpenResource fails across session or AppContainer boundaries (e.g.
+// RDP Indirect Display WUDFHost in Session 0 opening DWM's Session-N surface).
+// The KMD only answers if the calling process already has an open WDDM
+// allocation for that shared resource.
+#define VIOGPU_RES_RESOLVE_SHARED    0x105
 
 #define VIOGPU_CTX_INIT              0x200
 
@@ -277,6 +283,15 @@ typedef struct _VIOGPU_RES_RELEASE_REQ
 #pragma pack()
 
 #pragma pack(1)
+typedef struct _VIOGPU_RES_RESOLVE_SHARED_REQ
+{
+    ULONG KmtGlobal;   // in: exporter's global D3DKMT share handle (OptionsShared.modifier)
+    ULONG ResId;       // out: host virtio-gpu res_id
+    ULONGLONG Size;    // out: allocation size in bytes
+} VIOGPU_RES_RESOLVE_SHARED_REQ;
+#pragma pack()
+
+#pragma pack(1)
 typedef struct _VIOGPU_RES_BUSY_REQ
 {
     D3DKMT_HANDLE ResHandle;
@@ -378,6 +393,7 @@ typedef struct _VIOGPU_ESCAPE
         VIOGPU_RES_BUSY_REQ ResourceBusy;
         VIOGPU_SHMEM_INFO_REQ ShmemInfo;
         VIOGPU_RES_RELEASE_REQ ResRelease;
+        VIOGPU_RES_RESOLVE_SHARED_REQ ResResolveShared;
 
         VIOGPU_CTX_INIT_REQ CtxInit;
 

@@ -1,5 +1,5 @@
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 94a72f4..b718166 100644
+index 97e8402..8012b13 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
 @@ -247,7 +247,13 @@ typedef struct TRITON_DEVICE {
@@ -16,7 +16,7 @@ index 94a72f4..b718166 100644
  
  /* Defines a CalcPrivate*Size DDI whose private object has a fixed size. */
  #define TR_CALC_PRIVATE_SIZE(name, type, ...)                          \
-@@ -338,6 +344,26 @@ typedef struct TRITON_RESOURCE {
+@@ -342,6 +348,26 @@ typedef struct TRITON_RESOURCE {
  
      /* Head of the intrusive list of live views wrapping this resource. */
      TRITON_VIEWLINK       *pViewList;
@@ -44,10 +44,10 @@ index 94a72f4..b718166 100644
  
  /* Views keep the host desc they were created with, so recreating them after
 diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/triton12.h
-index 9eb6257..1e4b3aa 100644
+index e308108..53a995f 100644
 --- a/src/virtio/neptune/triton/triton12.h
 +++ b/src/virtio/neptune/triton/triton12.h
-@@ -125,6 +125,7 @@ triton12Device(D3D12DDI_HDEVICE hDevice)
+@@ -131,6 +131,7 @@ triton12Device(D3D12DDI_HDEVICE hDevice)
  /* Whether textures on CPU-visible heaps are built ROW_MAJOR for CPU access
   * (see TRITON12_ADAPTER). */
  BOOL triton12CpuVisibleTextures(PTRITON12_ADAPTER pAdapter);
@@ -55,7 +55,7 @@ index 9eb6257..1e4b3aa 100644
  
  typedef struct TRITON12_DESCRIPTOR_HEAP
  {
-@@ -192,6 +193,11 @@ typedef struct TRITON12_RESOURCE
+@@ -201,6 +202,11 @@ typedef struct TRITON12_RESOURCE
       * a present source a companion in its place where the source's shape
       * allows one. */
      BOOL                         ResidencyOnlyAlloc;
@@ -67,7 +67,7 @@ index 9eb6257..1e4b3aa 100644
  } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
  
  typedef struct TRITON12_QUERYHEAP
-@@ -327,7 +333,7 @@ typedef struct TRITON12_LIST
+@@ -336,7 +342,7 @@ typedef struct TRITON12_LIST
       * recording entries do not QueryInterface per call.  IfaceTried marks
       * an index as resolved, NULL included.  A list records on one thread
       * at a time, so no lock. */
@@ -76,7 +76,7 @@ index 9eb6257..1e4b3aa 100644
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,8 +348,25 @@ typedef struct TRITON12_LIST
+@@ -351,8 +357,25 @@ typedef struct TRITON12_LIST
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
@@ -128,10 +128,10 @@ index f012201..582dd86 100644
          ID3D11DeviceContext1_Flush(p->pCtx1);
      /* Tear down the present kernel context before the device goes away, under
 diff --git a/src/virtio/neptune/triton/tritonDDI12.c b/src/virtio/neptune/triton/tritonDDI12.c
-index bae8e4f..eb38ddf 100644
+index c3c5218..44673c5 100644
 --- a/src/virtio/neptune/triton/tritonDDI12.c
 +++ b/src/virtio/neptune/triton/tritonDDI12.c
-@@ -250,6 +250,30 @@ triton12CpuVisibleTextures(PTRITON12_ADAPTER pAdapter)
+@@ -251,6 +251,30 @@ triton12CpuVisibleTextures(PTRITON12_ADAPTER pAdapter)
      return pAdapter->CpuVisibleTextures;
  }
  
@@ -162,7 +162,7 @@ index bae8e4f..eb38ddf 100644
  #define HC12(bit) ((hc->have & TRITON_HC12_##bit) != 0)
  #define CAP12_HOST(name, lv, bit, hv) \
      TRITON_CAP_HOST("d3d12", name, lv, HC12(bit), hv)
-@@ -501,9 +525,24 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -502,9 +526,24 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
          if (OPT12_AT(0027)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0027 *o =
                  (D3D12DDI_D3D12_OPTIONS_DATA_0027 *)pArgs->pData;
@@ -189,7 +189,7 @@ index bae8e4f..eb38ddf 100644
          }
          if (OPT12_AT(0031)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0031 *o =
-@@ -589,9 +628,14 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
+@@ -590,9 +629,14 @@ triton12GetCaps(D3D12DDI_HADAPTER hAdapter, const D3D12DDIARG_GETCAPS *pArgs)
          if (OPT12_AT(0054)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0054 *o =
                  (D3D12DDI_D3D12_OPTIONS_DATA_0054 *)pArgs->pData;
@@ -207,7 +207,7 @@ index bae8e4f..eb38ddf 100644
          }
          if (OPT12_AT(0062)) {
              D3D12DDI_D3D12_OPTIONS_DATA_0062 *o =
-@@ -932,6 +976,34 @@ static const UINT8 s_msaa12Never[192] = {
+@@ -933,6 +977,34 @@ static const UINT8 s_msaa12Never[192] = {
      1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0,
  };
  
@@ -242,7 +242,7 @@ index bae8e4f..eb38ddf 100644
  static UINT
  t12MsaaQuality(PTRITON12_DEVICE p, DXGI_FORMAT Format, UINT SampleCount)
  {
-@@ -941,6 +1013,18 @@ t12MsaaQuality(PTRITON12_DEVICE p, DXGI_FORMAT Format, UINT SampleCount)
+@@ -942,6 +1014,18 @@ t12MsaaQuality(PTRITON12_DEVICE p, DXGI_FORMAT Format, UINT SampleCount)
              return (UINT)e;
      }
  
@@ -261,7 +261,7 @@ index bae8e4f..eb38ddf 100644
      /* Gate by the runtime's static NEVER-MSAA class (s_msaa12Never above),
       * EXCEPT the typeless family parents: the cast-set walk uses the
       * TYPELESS format as the root whose quality ladder every claiming
-@@ -1108,6 +1192,7 @@ triton12CheckFormatSupport(D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format,
+@@ -1109,6 +1193,7 @@ triton12CheckFormatSupport(D3D12DDI_HDEVICE hDevice, DXGI_FORMAT Format,
      }
  
      *pOut = caps;
@@ -269,7 +269,7 @@ index bae8e4f..eb38ddf 100644
      /* Cache only host answers: a FAILED query is either a transport
       * fault (DEVICE_REMOVED) or the host's per-format rejection, and
       * the XR_BIAS NOT_SUPPORTED answer derived from the latter is cheap
-@@ -1133,6 +1218,7 @@ triton12CheckMultisampleQualityLevels(D3D12DDI_HDEVICE hDevice,
+@@ -1134,6 +1219,7 @@ triton12CheckMultisampleQualityLevels(D3D12DDI_HDEVICE hDevice,
      if (Flags & D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_TILED_RESOURCE)
          return; /* no multisampled reserved resources */
      *pNumQualityLevels = t12MsaaQuality(p, Format, SampleCount);
@@ -296,7 +296,7 @@ index 537df8d..480106a 100644
          vd.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
          vd.Buffer.FirstElement = pArgs->Buffer.FirstElement;
 diff --git a/src/virtio/neptune/triton/tritonDxgi.c b/src/virtio/neptune/triton/tritonDxgi.c
-index bc4e182..6be5d28 100644
+index 43541ff..24ecc11 100644
 --- a/src/virtio/neptune/triton/tritonDxgi.c
 +++ b/src/virtio/neptune/triton/tritonDxgi.c
 @@ -22,6 +22,15 @@
@@ -431,7 +431,7 @@ index bc4e182..6be5d28 100644
     InterlockedDecrement(&pD->presentInFlight);
     return hr;
  }
-@@ -1330,20 +1420,92 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
+@@ -1333,20 +1423,92 @@ tritonDxgiPresent1(DXGI_DDI_ARG_PRESENT1 *pArgs)
      * the shared dmabuf.  Arm always -- the KMD's flip gate is keyed on the
      * token the arm submits; wait only for composited (non-primary)
      * surfaces. */
@@ -1190,10 +1190,10 @@ index 117e4b2..b165c5c 100644
  static void APIENTRY
  t12SetBackgroundProcessingMode0063(D3D12DDI_HDEVICE hDevice,
 diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/triton/tritonPresent12.c
-index 033c07f..acf8059 100644
+index 5fc41fc..d65b169 100644
 --- a/src/virtio/neptune/triton/tritonPresent12.c
 +++ b/src/virtio/neptune/triton/tritonPresent12.c
-@@ -111,6 +111,12 @@ triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
+@@ -139,6 +139,12 @@ triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
   * bits 62/63 clear for the KMD's namespaces; bit 31 of the counter word
   * separates this minter from the transport's (npt_mint_alloc_cookie) in
   * the same process. */
@@ -1206,7 +1206,7 @@ index 033c07f..acf8059 100644
  static ULONGLONG
  t12MintAllocCookie(void)
  {
-@@ -118,6 +124,7 @@ t12MintAllocCookie(void)
+@@ -146,6 +152,7 @@ t12MintAllocCookie(void)
      return ((ULONGLONG)GetCurrentProcessId() << 32) | 0x80000000ull |
             ((ULONG)InterlockedIncrement(&counter) & 0x7fffffffu);
  }
@@ -1214,7 +1214,7 @@ index 033c07f..acf8059 100644
  
  D3DKMT_HANDLE
  triton12AllocResidencyOnly(PTRITON12_DEVICE p, HANDLE hRTResource)
-@@ -480,7 +487,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -508,7 +515,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
      if (src && src->pResource && !src->pCompanion && !src->CompanionFailed &&
          q->pDev && (src->ResidencyOnlyAlloc || !src->hKMAllocation)) {
          D3D12_RESOURCE_DESC desc;
@@ -1223,7 +1223,7 @@ index 033c07f..acf8059 100644
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -536,6 +543,16 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -564,6 +571,16 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
       * carries the frame's writes (a D3D11On12 swapchain records its clear,
       * update and draw there) would show the previous frame. */
      const BOOL blt = pArgs->Flags.Blt ? TRUE : FALSE;
@@ -1354,7 +1354,7 @@ index c658197..6516fb5 100644
  
  static void APIENTRY
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index e47217f..5c52f90 100644
+index 4ee6e3b..c11cfa5 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
 @@ -15,6 +15,11 @@
@@ -1369,7 +1369,7 @@ index e47217f..5c52f90 100644
  /* tritonQuery.c; the DDI table in tritonDDI.c carries the same prototype. */
  void APIENTRY tritonCheckFormatSupport(D3D10DDI_HDEVICE, DXGI_FORMAT, UINT *);
  
-@@ -206,6 +211,16 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -207,6 +212,16 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
      r->pResource        = NULL;
      r->pPresentCompanion = NULL;
      r->pViewList        = NULL;
@@ -1386,7 +1386,7 @@ index e47217f..5c52f90 100644
      /* A resource is a display primary only when the runtime supplies
       * pPrimaryDesc (d3d10umddi.h: "If pPrimaryDesc absent, blt/copy style
       * is implied when used with Present").  BIND_PRESENT alone marks any
-@@ -242,10 +257,22 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -244,10 +259,22 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
      const BOOL exportableShape = pArgs->MipLevels <= 1 &&
                                   pArgs->ArraySize <= 1 &&
                                   pArgs->SampleDesc.Count <= 1;
@@ -1409,7 +1409,7 @@ index e47217f..5c52f90 100644
  
  
      /* Top-level dimensions come from the mip-0 entry of pMipInfoList. */
-@@ -323,7 +350,33 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
+@@ -325,7 +352,33 @@ tritonCreateResource(D3D10DDI_HDEVICE hDevice,
              ID3D11Resource_Release(r->pResource);
              r->pResource = NULL;
              tritonSetCreateError(pD, E_FAIL);
@@ -1443,7 +1443,7 @@ index e47217f..5c52f90 100644
          return;
      }
  
-@@ -520,6 +573,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -522,6 +575,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
@@ -1454,7 +1454,7 @@ index e47217f..5c52f90 100644
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
 diff --git a/src/virtio/neptune/triton/tritonResource12.c b/src/virtio/neptune/triton/tritonResource12.c
-index 2a23e5b..dd37234 100644
+index 7560f0f..94bd1d6 100644
 --- a/src/virtio/neptune/triton/tritonResource12.c
 +++ b/src/virtio/neptune/triton/tritonResource12.c
 @@ -99,6 +99,9 @@ t12ResourceDesc(const D3D12DDIARG_CREATERESOURCE_0003 *pR,
@@ -1467,7 +1467,7 @@ index 2a23e5b..dd37234 100644
      pDesc->Flags = f;
  }
  
-@@ -660,6 +663,10 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
+@@ -661,6 +664,10 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
      PTRITON12_DEVICE p = triton12Device(hDevice);
      PTRITON12_HEAP h = (PTRITON12_HEAP)hHeap.pDrvPrivate;
      PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
@@ -1479,7 +1479,7 @@ index 2a23e5b..dd37234 100644
          ID3D12Resource_Release(r->pCompanion);
          r->pCompanion = NULL;
 diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
-index e2da5c4..e24b26f 100644
+index e2da5c4..5b28600 100644
 --- a/src/virtio/virtio-gpu/wddm_hw.h
 +++ b/src/virtio/virtio-gpu/wddm_hw.h
 @@ -45,12 +45,12 @@ typedef ULONGLONG VIOGPU_UM_PTR;    // user-mode VA, zero-extended
@@ -1506,7 +1506,7 @@ index e2da5c4..e24b26f 100644
  {
      return (HANDLE)(ULONG_PTR)v;
  }
-@@ -119,6 +119,12 @@ typedef struct _VIOGPU_ADAPTERINFO
+@@ -119,6 +119,18 @@ typedef struct _VIOGPU_ADAPTERINFO
  #define VIOGPU_RES_BUSY              0x101
  #define VIOGPU_SHMEM_INFO            0x102
  #define VIOGPU_RES_RELEASE_WINDOW    0x103
@@ -1516,10 +1516,16 @@ index e2da5c4..e24b26f 100644
 +// destroys a private blob: the deferred destroy then runs on a System worker
 +// and finds no user view it would have to keep reserved.
 +#define VIOGPU_RES_UNMAP_VIEW        0x104
++// Resolve an exporter's global D3DKMT share handle to (ResId, Size) when
++// D3DKMTOpenResource fails across session or AppContainer boundaries (e.g.
++// RDP Indirect Display WUDFHost in Session 0 opening DWM's Session-N surface).
++// The KMD only answers if the calling process already has an open WDDM
++// allocation for that shared resource.
++#define VIOGPU_RES_RESOLVE_SHARED    0x105
  
  #define VIOGPU_CTX_INIT              0x200
  
-@@ -154,6 +160,23 @@ typedef struct _VIOGPU_ADAPTERINFO
+@@ -154,6 +166,23 @@ typedef struct _VIOGPU_ADAPTERINFO
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
  
@@ -1543,7 +1549,23 @@ index e2da5c4..e24b26f 100644
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
  {
-@@ -311,6 +334,35 @@ typedef struct _VIOGPU_GATE_ARM_REQ
+@@ -253,6 +282,15 @@ typedef struct _VIOGPU_RES_RELEASE_REQ
+ } VIOGPU_RES_RELEASE_REQ;
+ #pragma pack()
+ 
++#pragma pack(1)
++typedef struct _VIOGPU_RES_RESOLVE_SHARED_REQ
++{
++    ULONG KmtGlobal;   // in: exporter's global D3DKMT share handle (OptionsShared.modifier)
++    ULONG ResId;       // out: host virtio-gpu res_id
++    ULONGLONG Size;    // out: allocation size in bytes
++} VIOGPU_RES_RESOLVE_SHARED_REQ;
++#pragma pack()
++
+ #pragma pack(1)
+ typedef struct _VIOGPU_RES_BUSY_REQ
+ {
+@@ -311,6 +349,35 @@ typedef struct _VIOGPU_GATE_ARM_REQ
  #pragma pack()
  
  #pragma pack(1)
@@ -1579,7 +1601,15 @@ index e2da5c4..e24b26f 100644
  typedef struct _VIOGPU_ESCAPE
  {
      USHORT Type;
-@@ -334,6 +386,10 @@ typedef struct _VIOGPU_ESCAPE
+@@ -326,6 +393,7 @@ typedef struct _VIOGPU_ESCAPE
+         VIOGPU_RES_BUSY_REQ ResourceBusy;
+         VIOGPU_SHMEM_INFO_REQ ShmemInfo;
+         VIOGPU_RES_RELEASE_REQ ResRelease;
++        VIOGPU_RES_RESOLVE_SHARED_REQ ResResolveShared;
+ 
+         VIOGPU_CTX_INIT_REQ CtxInit;
+ 
+@@ -334,6 +402,10 @@ typedef struct _VIOGPU_ESCAPE
          VIOGPU_PRESENT_FENCE_REQ PresentFence;
  
          VIOGPU_GATE_ARM_REQ GateArm;
@@ -1590,7 +1620,7 @@ index e2da5c4..e24b26f 100644
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
-@@ -369,6 +425,11 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
+@@ -369,6 +441,11 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
  // inside the D3D12 runtime, which rejects an object owning no allocation with
  // E_INVALIDARG without ever consulting the driver.
  #define VIOGPU_BLOB_FLAG_RESIDENCY_ONLY   0x0010
@@ -1602,7 +1632,7 @@ index e2da5c4..e24b26f 100644
  #pragma pack(1)
  typedef struct _VIOGPU_RESOURCE_BLOB_OPTIONS
  {
-@@ -443,6 +504,14 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
+@@ -443,6 +520,14 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
  } VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS;
  #pragma pack()
  
@@ -1617,7 +1647,7 @@ index e2da5c4..e24b26f 100644
  #define VIOGPU_RESOURCE_TYPE_3D     0
  #define VIOGPU_RESOURCE_TYPE_BLOB   1
  #define VIOGPU_RESOURCE_TYPE_IMPORT 2
-@@ -482,7 +551,7 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
+@@ -482,7 +567,7 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
  // blob_id) is unique among live shared textures -- the pending blob is
  // staged per transport context under a per-context-monotonic blob_id.
  // Bit 62 namespaces these away from KMD-minted EX cookies (bit 63).
@@ -1626,7 +1656,7 @@ index e2da5c4..e24b26f 100644
  {
      return (1ULL << 62) | ((ULONGLONG)create_ctx_id << 44) | (blob_id & ((1ULL << 44) - 1));
  }
-@@ -520,11 +589,26 @@ struct _VIOGPU_BLIT_PRESENT
+@@ -520,11 +605,26 @@ struct _VIOGPU_BLIT_PRESENT
  #define VIOGPU_CMD_GATE               0x9 // Hold DMA completion until the VIOGPU_ARM_GATE
                                            // token (ULONGLONG body) fires -- KMD-internal,
                                            // never reaches virtio
@@ -3048,7 +3078,7 @@ index dbee43f..ed0a88f 100644
  vn_renderer_destroy(struct vn_renderer *renderer,
                      const VkAllocationCallbacks *alloc)
 diff --git a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
-index 0acb349..d6d397f 100644
+index 0acb349..0628741 100644
 --- a/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 +++ b/src/virtio/vulkan/vn_renderer_virtgpu_win32.c
 @@ -1,13 +1,16 @@
@@ -3979,29 +4009,127 @@ index 0acb349..d6d397f 100644
           },
        };
  
-@@ -1546,11 +2109,21 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+@@ -1516,6 +2079,83 @@ virtgpu_ioctl_open_resource(struct virtgpu *gpu,
+    }
+ }
+ 
++/* vgpu: cross-session / AppContainer shared-resource import fallback.
++ * Legacy global D3DKMT handles cannot be opened with D3DKMTOpenResource across
++ * Terminal Services session boundaries (e.g. RDP Indirect Display WUDFHost in
++ * Session 0 opening DWM's Session-N swapchain surface).  When the calling
++ * process already holds an open WDDM allocation for that shared resource
++ * (authorized by dxgkrnl), the KMD resolves kmt_global -> (res_id, size) and
++ * we create a local VIOGPU_RESOURCE_TYPE_IMPORT alias to attach res_id to this
++ * Venus context. */
++static NTSTATUS
++virtgpu_ioctl_import_shared_fallback(struct virtgpu *gpu,
++                                     D3DKMT_HANDLE kmt_global,
++                                     D3DKMT_HANDLE *alloc_handle,
++                                     D3DKMT_HANDLE *res_kmt_local,
++                                     VIOGPU_RES_INFO_REQ *res_info)
++{
++   if (gpu->ddicb != NULL || !kmt_global)
++      return STATUS_INVALID_PARAMETER;
++
++   VIOGPU_ESCAPE resolve_esc = {
++      .Type = VIOGPU_RES_RESOLVE_SHARED,
++      .DataLength = sizeof(resolve_esc.ResResolveShared),
++      .ResResolveShared = {
++         .KmtGlobal = kmt_global,
++      },
++   };
++   NTSTATUS status = virtgpu_ioctl_escape(gpu, &resolve_esc);
++   if (!NT_SUCCESS(status)) {
++      vn_log(gpu->instance, "vgpu: RES_RESOLVE_SHARED(0x%x) failed: 0x%lx",
++             kmt_global, status);
++      return status;
++   }
++   if (!resolve_esc.ResResolveShared.ResId || !resolve_esc.ResResolveShared.Size)
++      return STATUS_INVALID_PARAMETER;
++
++   VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX alloc_priv = {
++      .Base = {
++         .Type = VIOGPU_RESOURCE_TYPE_IMPORT,
++         .OptionsImport = {
++            .res_id = resolve_esc.ResResolveShared.ResId,
++         },
++         .Size = resolve_esc.ResResolveShared.Size,
++      },
++      .LookupCookie = virtgpu_mint_alloc_cookie(),
++   };
++   VIOGPU_CREATE_RESOURCE_EXCHANGE res_priv = { 0 };
++   D3DDDI_ALLOCATIONINFO alloc_info = {
++      .pPrivateDriverData = &alloc_priv,
++      .PrivateDriverDataSize = sizeof(alloc_priv),
++   };
++   D3DKMT_CREATEALLOCATION create = {
++      .hDevice = gpu->d3dkmt.device,
++      .pPrivateDriverData = &res_priv,
++      .PrivateDriverDataSize = sizeof(res_priv),
++      .NumAllocations = 1,
++      .pAllocationInfo = &alloc_info,
++      .Flags = {
++         .CreateResource = 1,
++      },
++   };
++   status = gpu->d3dkmt.cb.createAllocation(&create);
++   if (!NT_SUCCESS(status)) {
++      vn_log(gpu->instance, "vgpu: IMPORT CreateAllocation(res_id=%lu) failed: 0x%lx",
++             (unsigned long)resolve_esc.ResResolveShared.ResId, status);
++      return status;
++   }
++
++   *res_kmt_local = create.hResource;
++   *alloc_handle = alloc_info.hAllocation;
++   memset(res_info, 0, sizeof(*res_info));
++   res_info->Id = resolve_esc.ResResolveShared.ResId;
++   res_info->Size = resolve_esc.ResResolveShared.Size;
++   res_info->IsBlob = TRUE;
++   res_info->IsCreated = TRUE;
++   res_info->BlobMem = gpu->bo_blob_mem;
++   return STATUS_SUCCESS;
++}
++
+ static VkResult
+ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+                               VkDeviceSize size,
+@@ -1536,7 +2176,7 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+    // TODO: virtgpu_ioctl_open_resource_from_nthandle
+    assert(is_kmt);
+ 
+-   D3DKMT_HANDLE alloc, kmt_local,
++   D3DKMT_HANDLE alloc = 0, kmt_local = 0,
+       kmt_global = (D3DKMT_HANDLE)(uintptr_t)handle;
+ 
+    const VkD3DDDIOpenResource *d3d_open =
+@@ -1545,12 +2185,24 @@ virtgpu_bo_create_from_handle(struct vn_renderer *renderer,
+    NTSTATUS status =
        virtgpu_ioctl_open_resource(gpu, kmt_global, &alloc, &kmt_local, &res_info, d3d_open);
     if (!NT_SUCCESS(status)) {
-       vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
-+      mtx_unlock(&gpu->win32_handle_import_mutex);
-       return VK_ERROR_DEVICE_LOST;
+-      vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
+-      return VK_ERROR_DEVICE_LOST;
++      status = virtgpu_ioctl_import_shared_fallback(gpu, kmt_global, &alloc,
++                                                    &kmt_local, &res_info);
++      if (!NT_SUCCESS(status)) {
++         vn_log(gpu->instance, "failed to open resource: 0x%lx", status);
++         mtx_unlock(&gpu->win32_handle_import_mutex);
++         return VK_ERROR_DEVICE_LOST;
++      }
     }
  
     if (!alloc)
        goto fail;
 +
-+   /* vgpu: the KMD attaches the opened resource to our host context with a
-+    * control-queue command, while the import that names it rides the venus
-+    * ring, which the host processes independently ("vkr: failed to import
-+    * resource: invalid res_id").  A fenced submission on the same control
-+    * queue completes only after the attach. */
-+   status = virtgpu_ioctl_wait(gpu);
-+   if (!NT_SUCCESS(status))
-+      vn_log(gpu->instance, "vgpu: attach sync after open failed: 0x%lx", status);
++   /* vgpu: the KMD now attaches shared/import allocations synchronously on
++    * the VirtIO control queue (CtxResourceSync) during OpenAllocation.
++    * Avoid calling virtgpu_ioctl_wait() (D3DKMTSignalSynchronizationObjectFromGpu
++    * + WaitForSingleObject) here, because under RDP Indirect Display (WUDFHost
++    * / IddCx) dxgkrnl holds a session/OpenResource lock and waiting on a VidSch
++    * monitored fence deadlocks WUDFHost. */
     bo = util_sparse_array_get(&gpu->bo_array, alloc);
  
     /* Upon import, blob_flags is not passed to the kernel and is only for
-@@ -1655,8 +2228,15 @@ virtgpu_bo_create_from_device_memory(
+@@ -1655,8 +2307,15 @@ virtgpu_bo_create_from_device_memory(
     struct vn_renderer_bo **out_bo)
  {
     struct virtgpu *gpu = (struct virtgpu *)renderer;
@@ -4018,7 +4146,7 @@ index 0acb349..d6d397f 100644
  
     uint32_t res_id;
  
-@@ -1668,9 +2248,11 @@ virtgpu_bo_create_from_device_memory(
+@@ -1668,9 +2327,11 @@ virtgpu_bo_create_from_device_memory(
     }
  
     D3DKMT_HANDLE alloc, kmt_local, kmt_global;
@@ -4031,7 +4159,7 @@ index 0acb349..d6d397f 100644
     if (!NT_SUCCESS(status)) {
        vn_log(gpu->instance,
               "RESOURCE_CREATE_BLOB failed: type=%u, flags=%u, size=%zu, "
-@@ -1692,6 +2274,7 @@ virtgpu_bo_create_from_device_memory(
+@@ -1692,6 +2353,7 @@ virtgpu_bo_create_from_device_memory(
           .DataLength = sizeof(res_info.ResourceInfo),
           .ResourceInfo = {
              .ResHandle = alloc,
@@ -4039,7 +4167,7 @@ index 0acb349..d6d397f 100644
           },
        };
  
-@@ -1725,7 +2308,10 @@ virtgpu_bo_create_from_device_memory(
+@@ -1725,7 +2387,10 @@ virtgpu_bo_create_from_device_memory(
        },
        .alloc = alloc,
        .blob_flags = blob_flags,
@@ -4050,7 +4178,7 @@ index 0acb349..d6d397f 100644
  
     if (gpu->ddicb != NULL) {
        bo->h = h;
-@@ -1770,7 +2356,9 @@ virtgpu_bo_map(struct vn_renderer *renderer,
+@@ -1770,7 +2435,9 @@ virtgpu_bo_map(struct vn_renderer *renderer,
     const bool mappable = bo->blob_flags & VIOGPU_BLOB_FLAG_USE_MAPPABLE;
  
     /* not thread-safe but is fine */
@@ -4061,7 +4189,7 @@ index 0acb349..d6d397f 100644
        NTSTATUS status =
           virtgpu_ioctl_lock(gpu, bo->alloc, &bo->base.mmap_ptr);
        if (!NT_SUCCESS(status)) {
-@@ -1801,6 +2389,31 @@ virtgpu_bo_export_handle(struct vn_renderer *renderer,
+@@ -1801,6 +2468,31 @@ virtgpu_bo_export_handle(struct vn_renderer *renderer,
        return NULL /* TODO */;
  }
  
@@ -4093,7 +4221,7 @@ index 0acb349..d6d397f 100644
  static bool
  virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
  {
-@@ -1817,9 +2430,12 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+@@ -1817,9 +2509,12 @@ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
        return false;
     }
  
@@ -4108,7 +4236,7 @@ index 0acb349..d6d397f 100644
     }
  
     /* Set alloc and res to 0 to indicate that the bo is invalid. Must be set
-@@ -1981,8 +2597,13 @@ virtgpu_shmem_destroy_now(struct vn_renderer *renderer,
+@@ -1981,8 +2676,13 @@ virtgpu_shmem_destroy_now(struct vn_renderer *renderer,
     struct virtgpu *gpu = (struct virtgpu *)renderer;
     struct virtgpu_shmem *shmem = (struct virtgpu_shmem *)_shmem;
  
@@ -4124,7 +4252,7 @@ index 0acb349..d6d397f 100644
     virtgpu_ioctl_resource_destroy_blob(gpu, shmem->alloc, shmem->kmt,
                                         shmem->h);
  }
-@@ -2015,14 +2636,19 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
+@@ -2015,14 +2715,19 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
     HANDLE h = NULL; /* This is a device allocation */
     D3DKMT_HANDLE alloc, kmt;
  
@@ -4148,7 +4276,7 @@ index 0acb349..d6d397f 100644
     if (!NT_SUCCESS(status)) {
        virtgpu_ioctl_resource_destroy_blob(gpu, alloc, kmt, h);
        vn_log(gpu->instance, "failed to map blob resource: 0x%lx", status);
-@@ -2039,7 +2665,11 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
+@@ -2039,7 +2744,11 @@ virtgpu_shmem_create(struct vn_renderer *renderer, size_t size)
           .mmap_ptr = ptr,
        },
        .alloc = alloc,
@@ -4160,7 +4288,7 @@ index 0acb349..d6d397f 100644
  
     if (gpu->ddicb != NULL) {
        shmem->h = h;
-@@ -2108,6 +2738,18 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
+@@ -2108,6 +2817,18 @@ virtgpu_init_renderer_info(struct virtgpu *gpu)
     assert(capset->supports_multiple_timelines);
     info->max_timeline_count = gpu->max_timeline_count;
  
@@ -4179,7 +4307,7 @@ index 0acb349..d6d397f 100644
     /* Use guest blob allocations from dedicated heap (Host visible memory) */
     //if (gpu->bo_blob_mem == VIOGPU_BLOB_MEM_HOST3D && capset->use_guest_vram)
     //   info->has_guest_vram = true;
-@@ -2167,9 +2809,16 @@ virtgpu_destroy(struct vn_renderer *renderer,
+@@ -2167,9 +2888,16 @@ virtgpu_destroy(struct vn_renderer *renderer,
     struct virtgpu *gpu = (struct virtgpu *)renderer;
  
     vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
@@ -4196,7 +4324,7 @@ index 0acb349..d6d397f 100644
     if (gpu->d3dkmt.device)
        virtgpu_ioctl_destroy_device(gpu);
     if (gpu->d3dkmt.adapter)
-@@ -2179,6 +2828,7 @@ virtgpu_destroy(struct vn_renderer *renderer,
+@@ -2179,6 +2907,7 @@ virtgpu_destroy(struct vn_renderer *renderer,
  
     mtx_destroy(&gpu->win32_handle_import_mutex);
     mtx_destroy(&gpu->ctx.lock);
@@ -4204,7 +4332,7 @@ index 0acb349..d6d397f 100644
  
     util_sparse_array_finish(&gpu->shmem_array);
     util_sparse_array_finish(&gpu->bo_array);
-@@ -2199,6 +2849,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+@@ -2199,6 +2928,7 @@ virtgpu_init(struct virtgpu *gpu, void *info)
     mtx_init(&gpu->win32_handle_import_mutex, mtx_plain);
  
     mtx_init(&gpu->ctx.lock, mtx_plain);
@@ -4212,7 +4340,7 @@ index 0acb349..d6d397f 100644
  
     VkResult result = virtgpu_open(gpu, info);
     if (result == VK_SUCCESS)
-@@ -2220,6 +2871,8 @@ virtgpu_init(struct virtgpu *gpu, void *info)
+@@ -2220,6 +2950,8 @@ virtgpu_init(struct virtgpu *gpu, void *info)
     gpu->base.ops.destroy = virtgpu_destroy;
     gpu->base.ops.submit = virtgpu_submit;
     gpu->base.ops.wait = virtgpu_wait;
@@ -4221,7 +4349,7 @@ index 0acb349..d6d397f 100644
  
     gpu->base.shmem_ops.create = virtgpu_shmem_create;
     gpu->base.shmem_ops.destroy = virtgpu_shmem_destroy;
-@@ -2274,3 +2927,50 @@ vn_renderer_create_virtgpu_win32(struct vn_instance *instance,
+@@ -2274,3 +3006,50 @@ vn_renderer_create_virtgpu_win32(struct vn_instance *instance,
  
     return VK_SUCCESS;
  }

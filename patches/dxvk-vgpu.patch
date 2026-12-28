@@ -537,11 +537,47 @@ index 7fb070d5..81c960f9 100644
      /**
       * \brief Queries mapped image subresource layout
       *
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index 3b5b7390..17f1e2d3 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -157,7 +157,12 @@ namespace dxvk {
+     m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import)
+       ? m_info.initialLayout : m_info.layout;
+ 
+-    assignStorage(allocateStorage());
++    auto storage = allocateStorage();
++    if (!storage) {
++      m_allocator->unregisterResource(this);
++      throw DxvkError("DxvkImage: Failed to allocate image storage");
++    }
++    assignStorage(std::move(storage));
+   }
+ 
+ 
 diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
-index e705ed91..bc1a8ebb 100644
+index e705ed91..e6f1e1a5 100644
 --- a/src/dxvk/dxvk_queue.cpp
 +++ b/src/dxvk/dxvk_queue.cpp
-@@ -210,12 +210,21 @@ namespace dxvk {
+@@ -20,6 +20,17 @@ namespace dxvk {
+     VkResult vrTransfer = vk->vkCreateSemaphore(vk->device(), &semaphoreInfo, nullptr, &m_semaphores.transfer);
+ 
+     if (vrGraphics || vrTransfer) {
++      { std::unique_lock<dxvk::mutex> lock(m_mutex);
++        m_stopped.store(true);
++      }
++      m_appendCond.notify_all();
++      m_submitCond.notify_all();
++      m_submitThread.join();
++      m_finishThread.join();
++      if (m_semaphores.graphics)
++        vk->vkDestroySemaphore(vk->device(), m_semaphores.graphics, nullptr);
++      if (m_semaphores.transfer)
++        vk->vkDestroySemaphore(vk->device(), m_semaphores.transfer, nullptr);
+       throw DxvkError(str::format("Failed to create timeline semaphores: ",
+         vrGraphics > vrTransfer ? vrGraphics : vrTransfer));
+     }
+@@ -210,12 +221,21 @@ namespace dxvk {
            Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", entry.result));
            m_lastError = entry.result;
  

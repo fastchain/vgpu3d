@@ -1639,6 +1639,38 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 KeReleaseSpinLock(&m_PendingCreateLock, irql);
                 break;
             }
+        case VIOGPU_RES_RESOLVE_SHARED:
+            {
+                size = sizeof(VIOGPU_RES_RESOLVE_SHARED_REQ);
+                if (pVioGpuEscape->DataLength < size)
+                {
+                    return STATUS_INVALID_BUFFER_SIZE;
+                }
+                ULONG kmtGlobal = pVioGpuEscape->ResResolveShared.KmtGlobal;
+                if (kmtGlobal == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                VioGpuAllocation *allocation = AllocationBySharedKmtRef(kmtGlobal);
+                if (allocation == NULL)
+                {
+                    DbgPrint(TRACE_LEVEL_ERROR,
+                             ("%s RES_RESOLVE_SHARED kmt=0x%x not found\n", __FUNCTION__, kmtGlobal));
+                    return STATUS_NOT_FOUND;
+                }
+                if (!allocation->IsOpenInProcess(PsGetCurrentProcess()))
+                {
+                    DbgPrint(TRACE_LEVEL_ERROR,
+                             ("%s RES_RESOLVE_SHARED kmt=0x%x res_id=%d not open in process %p\n",
+                              __FUNCTION__, kmtGlobal, allocation->GetId(), PsGetCurrentProcess()));
+                    allocation->Release();
+                    return STATUS_ACCESS_DENIED;
+                }
+                pVioGpuEscape->ResResolveShared.ResId = allocation->GetId();
+                pVioGpuEscape->ResResolveShared.Size = allocation->GetSize();
+                allocation->Release();
+                break;
+            }
         case VIOGPU_RES_RELEASE_WINDOW:
         case VIOGPU_RES_UNMAP_VIEW:
             {
@@ -4433,6 +4465,25 @@ VioGpuAllocation *VioGpuAdapter::AllocationByResIdRef(UINT resId)
         // only the owner can be the target of a map or unmap.
         if (n->allocation != NULL && n->allocation->GetId() == resId && n->allocation->IsMappable() &&
             n->allocation->TryAddRef())
+        {
+            found = n->allocation;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    return found;
+}
+
+VioGpuAllocation *VioGpuAdapter::AllocationBySharedKmtRef(ULONG kmtGlobal)
+{
+    VioGpuAllocation *found = NULL;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    for (LIST_ENTRY *e = m_CookieMapList.Flink; e != &m_CookieMapList; e = e->Flink)
+    {
+        ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
+        if (n->allocation != NULL && n->allocation->IsShared() && n->allocation->GetId() != 0 &&
+            (ULONG)n->allocation->GetBlobModifier() == kmtGlobal && n->allocation->TryAddRef())
         {
             found = n->allocation;
             break;

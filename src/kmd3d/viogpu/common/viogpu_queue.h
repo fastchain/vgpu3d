@@ -312,6 +312,7 @@ class CtrlQueue : public VioGpuQueue
     bool CreateResourceBlob(UINT res_id, UINT ctx_id, VIOGPU_RESOURCE_BLOB_OPTIONS *options, ULONGLONG size);
     void DestroyResource(UINT id, void (*complete_cb)(void *, void *, void *), void *complete_ctx);
     void CtxResource(bool attach, UINT ctx_id, UINT res_id);
+    BOOLEAN CtxResourceSync(bool attach, UINT ctx_id, UINT res_id);
 
     // FALSE => the command could not be queued (vbuf pool exhausted) and
     // complete_cb will never fire; the caller owns any drop/cleanup.

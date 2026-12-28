@@ -1918,6 +1918,22 @@ BOOLEAN VioGpuAllocation::IsOpenOn(VioGpuDevice *pDevice)
     return Find(pDevice) != nullptr;
 }
 
+BOOLEAN VioGpuAllocation::IsOpenInProcess(PEPROCESS pProcess)
+{
+    PAGED_CODE();
+
+    if (pProcess == NULL)
+    {
+        return FALSE;
+    }
+    auto lock_guard = LockGuard();
+    return m_DeviceAllocations.find([pProcess](VioGpuDeviceAllocation *pDeviceAllocation)
+    {
+        VioGpuDevice *dev = pDeviceAllocation->GetDevice();
+        return dev != NULL && dev->GetProcess() == pProcess;
+    }) != nullptr;
+}
+
 VioGpuDeviceAllocation *VioGpuAllocation::Open(VioGpuDevice *pDevice)
 {
     PAGED_CODE();

@@ -155,6 +155,21 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
         return m_Size;
     }
 
+    inline BOOL IsShared() const
+    {
+        return m_IsShared;
+    }
+
+    inline BOOL IsImport() const
+    {
+        return m_IsImport;
+    }
+
+    inline ULONGLONG GetBlobModifier() const
+    {
+        return m_BlobModifier;
+    }
+
     // Translate a 2D resource coordinate to the attached guest backing
     // layout used by VIRTIO_GPU_CMD_TRANSFER_{TO,FROM}_HOST_3D.  The box
     // selects pixels in the host resource; offset independently selects the
@@ -262,6 +277,7 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     // one, but escape payloads are unvalidated UMD bytes, so this is what
     // stands between a caller and an allocation it never opened.
     BOOLEAN IsOpenOn(VioGpuDevice *pDevice);
+    BOOLEAN IsOpenInProcess(PEPROCESS pProcess);
   private:
     inline LinkedList<VioGpuDeviceAllocation>::Entry *Find(VioGpuDevice *pDevice);
     inline BOOLEAN MapBlobLocked(UINT ctx_id, void (*complete_cb)(void *, void *, void *), void *complete_ctx);

@@ -65,6 +65,11 @@ VioGpuDevice::VioGpuDevice(VioGpuAdapter *pAdapter) : m_Context(pAdapter), m_Vir
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s\n", __FUNCTION__));
 
     m_pAdapter = pAdapter;
+    m_Process = PsGetCurrentProcess();
+    if (m_Process != NULL)
+    {
+        ObReferenceObject(m_Process);
+    }
 }
 
 VioGpuDevice::~VioGpuDevice()
@@ -75,6 +80,11 @@ VioGpuDevice::~VioGpuDevice()
     // The stamp table compares device pointers, so nothing may stay bound
     // to this one once its address can be reused.
     m_pAdapter->commander.FreeStamped(this);
+    if (m_Process != NULL)
+    {
+        ObDereferenceObject(m_Process);
+        m_Process = NULL;
+    }
 }
 
 NTSTATUS VioGpuDevice::GenerateBltPresent(DXGKARG_PRESENT *pPresent, VioGpuDeviceAllocation *srcDev, VioGpuDeviceAllocation *dstDev)
@@ -901,7 +911,16 @@ VioGpuDeviceAllocation::VioGpuDeviceAllocation(VioGpuDevice *device, VioGpuAlloc
     // residency-only blob (id 0) names no host resource.
     if (!m_pDevice->m_Context.IsEmpty() && m_pAllocation->GetId() != 0)
     {
-        m_pDevice->GetCtrlQueue()->CtxResource(true, m_pDevice->m_Context.GetId(), m_pAllocation->GetId());
+        const BOOLEAN syncAttach = m_pAllocation->IsImport() || m_pAllocation->IsShared() ||
+            (m_pAllocation->IsBlob() && (m_pAllocation->m_Blob.Options.blob_flags & VIOGPU_BLOB_FLAG_USE_SHAREABLE));
+        if (syncAttach)
+        {
+            m_pDevice->GetCtrlQueue()->CtxResourceSync(true, m_pDevice->m_Context.GetId(), m_pAllocation->GetId());
+        }
+        else
+        {
+            m_pDevice->GetCtrlQueue()->CtxResource(true, m_pDevice->m_Context.GetId(), m_pAllocation->GetId());
+        }
         m_attached = true;
     }
     m_AttachedToVirgl = false;
