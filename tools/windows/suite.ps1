@@ -12,6 +12,13 @@ function Shot($name) {
   [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
   $bmp.Save("$shots\$name.png"); $bmp.Dispose()
 }
+# Windows turns the display off after 5 idle minutes; DWM then stops composing and the checks of the composed screen
+# fail.  Wake it with a mouse nudge, then keep it on while this script runs.
+Add-Type 'using System; using System.Runtime.InteropServices; public class VgpuWake {
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, UIntPtr e);
+  [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f); }'
+$null = [VgpuWake]::SetThreadExecutionState([uint32]2147483651)  # ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+[VgpuWake]::mouse_event(1, 5, 5, 0, [UIntPtr]::Zero); Start-Sleep 1; [VgpuWake]::mouse_event(1, -5, -5, 0, [UIntPtr]::Zero); Start-Sleep 4
 $results = @()
 # Run one test: stdout/stderr to a file, kill after $Timeout s, optional screenshot after $ShotAfter s.
 # -Info: a comparison run, reported but not counted.
@@ -43,6 +50,8 @@ foreach ($a in 'x86_64', 'i686') {
   T "d3d9test_$a" "$Dir\d3d9test_$a.exe" -ShotAfter 2
   # the same with the BGRX blt path off (VGPU_BLT12=0): the window pixel shows what the old path presents
   $env:VGPU_BLT12 = "0"; T "d3d9test_${a}_blt12off" "$Dir\d3d9test_$a.exe" -ShotAfter 2 -Info; Remove-Item Env:VGPU_BLT12
+  # multisampled back buffers: resolved before the same path; they once rendered but presented nothing
+  foreach ($s in 2, 4, 8) { T "d3d9test_${a}_msaa$s" "$Dir\d3d9test_$a.exe" @('1', "$s") }
   T "d3d11test_$a" "$Dir\d3d11test_$a.exe"
   T "d3d12test_$a" "$Dir\d3d12test_$a.exe"
   T "dxrtest_$a" "$Dir\dxrtest_$a.exe"

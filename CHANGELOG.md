@@ -7,6 +7,9 @@
   only its loading state for minutes after login. NVIDIA renders into linear images only when a row is a multiple of
   128 bytes, but its Vulkan driver lays shareable images out with 32-byte rows, so e.g. a 961 pixel wide window
   failed on its first frame. Venus now requests a padded row for such images; the others are created as before.
+- **Direct3D 9 windows with anti-aliasing stayed black.** The frame was rendered but never presented: the
+  single-sample copy that a multisampled back buffer is resolved into could not be created. It now is, and goes
+  through the same path as frames without anti-aliasing.
 
 ## 1.0.26360.2142 (2026-12-26)
 

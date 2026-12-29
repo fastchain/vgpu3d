@@ -6,6 +6,9 @@
  * buffer, which can render and read back correctly and still never reach DWM.  Reports the adapter
  * description D3D9 sees.  "d3d9test <seconds>" presents longer and reports the process's handle
  * count and reserved-only address space after the first second and at the end (a leak check).
+ * "d3d9test <seconds> <samples>" uses a multisampled back buffer; that cannot be read back directly,
+ * so the readback goes through a resolved copy.  The last frame is a grid of differently coloured
+ * tiles, checked one by one: a frame in the wrong memory layout keeps a plain colour intact.
  * SPDX-License-Identifier: MIT
  */
 #define COBJMACROS
@@ -28,6 +31,18 @@ reserved_mib(void)
             break;
     }
     return total / 1048576.0;
+}
+
+enum { WIDTH = 640, HEIGHT = 480, TILE = 40, COLS = WIDTH / TILE, ROWS = HEIGHT / TILE };
+
+static void
+clear_tiles(IDirect3DDevice9 *dev)
+{
+    for (int y = 0; y < ROWS; y++)
+        for (int x = 0; x < COLS; x++) {
+            const D3DRECT r = { x * TILE, y * TILE, (x + 1) * TILE, (y + 1) * TILE };
+            IDirect3DDevice9_Clear(dev, 1, &r, D3DCLEAR_TARGET, D3DCOLOR_XRGB(x * 16, y * 20, 120), 1.0f, 0);
+        }
 }
 
 static LRESULT CALLBACK
@@ -59,9 +74,11 @@ main(int argc, char **argv)
     D3DPRESENT_PARAMETERS pp = { 0 };
     pp.Windowed = TRUE;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    const int samples = argc > 2 ? atoi(argv[2]) : 0;
+    pp.MultiSampleType = (D3DMULTISAMPLE_TYPE)samples;
     pp.BackBufferFormat = D3DFMT_X8R8G8B8;
-    pp.BackBufferWidth = 64;
-    pp.BackBufferHeight = 64;
+    pp.BackBufferWidth = WIDTH;
+    pp.BackBufferHeight = HEIGHT;
     pp.hDeviceWindow = hwnd;
     pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
     IDirect3DDevice9 *dev = NULL;
@@ -76,8 +93,18 @@ main(int argc, char **argv)
     IDirect3DDevice9_Clear(dev, 0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(64, 128, 191), 1.0f, 0);
     IDirect3DSurface9 *bb = NULL, *sys = NULL;
     IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb);
-    IDirect3DDevice9_CreateOffscreenPlainSurface(dev, 64, 64, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL);
-    hr = IDirect3DDevice9_GetRenderTargetData(dev, bb, sys);
+    IDirect3DDevice9_CreateOffscreenPlainSurface(dev, WIDTH, HEIGHT, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &sys, NULL);
+    IDirect3DSurface9 *readable = bb;
+    hr = S_OK;
+    if (samples) {
+        readable = NULL;
+        hr = IDirect3DDevice9_CreateRenderTarget(dev, WIDTH, HEIGHT, D3DFMT_X8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE,
+                                                 &readable, NULL);
+        if (SUCCEEDED(hr))
+            hr = IDirect3DDevice9_StretchRect(dev, bb, NULL, readable, NULL, D3DTEXF_NONE);
+    }
+    if (SUCCEEDED(hr))
+        hr = IDirect3DDevice9_GetRenderTargetData(dev, readable, sys);
     D3DLOCKED_RECT lr;
     int ok = 0;
     if (SUCCEEDED(hr) && SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY))) {
@@ -136,9 +163,32 @@ main(int argc, char **argv)
     ClientToScreen(hwnd, &c);
     HDC screen = GetDC(NULL);
     COLORREF wpx = GetPixel(screen, c.x, c.y);
-    ReleaseDC(NULL, screen);
     const int shown = abs(GetRValue(wpx) - 200) <= 2 && abs(GetGValue(wpx) - 40) <= 2 && abs(GetBValue(wpx) - 120) <= 2;
     printf("[%s] window pixel R=%u G=%u B=%u (expect 200 40 120)\n", shown ? "PASS" : "FAIL", GetRValue(wpx),
            GetGValue(wpx), GetBValue(wpx));
-    return ok && shown ? 0 : 1;
+
+    /* the same with a pattern; the window scales the frame, so look at the middle of each tile */
+    end = GetTickCount() + 1000;
+    while (GetTickCount() < end) {
+        MSG msg;
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+            DispatchMessageA(&msg);
+        clear_tiles(dev);
+        if (FAILED(IDirect3DDevice9_Present(dev, NULL, NULL, NULL, NULL))) {
+            printf("[FAIL] Present\n");
+            return 1;
+        }
+    }
+    Sleep(200);
+    int wrong = 0;
+    for (int y = 0; y < ROWS; y++)
+        for (int x = 0; x < COLS; x++) {
+            POINT m = { (2 * x + 1) * rc.right / (2 * COLS), (2 * y + 1) * rc.bottom / (2 * ROWS) };
+            ClientToScreen(hwnd, &m);
+            const COLORREF c1 = GetPixel(screen, m.x, m.y);
+            wrong += abs(GetRValue(c1) - x * 16) > 2 || abs(GetGValue(c1) - y * 20) > 2 || abs(GetBValue(c1) - 120) > 2;
+        }
+    ReleaseDC(NULL, screen);
+    printf("[%s] window pattern: %d of %d tiles wrong\n", wrong ? "FAIL" : "PASS", wrong, COLS * ROWS);
+    return ok && shown && !wrong ? 0 : 1;
 }

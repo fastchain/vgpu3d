@@ -98,8 +98,10 @@ npt_D3D12SerializeVersionedRootSignature(const D3D12_VERSIONED_ROOT_SIGNATURE_DE
  *
  * The ring is created at the source's first such present and reused; slots
  * cycle so a kernel present still waiting for DWM's next frame keeps its
- * pixels.  Lists hold a reference while a present is pending, so a source
- * destroyed between record and execute keeps its allocations until then. */
+ * pixels.  A multisampled source (a D3D9 MSAA back buffer) is resolved into
+ * a single-sample texture first, and the copy reads that.  Lists hold a
+ * reference while a present is pending, so a source destroyed between record
+ * and execute keeps its allocations until then. */
 
 struct vgpu_blt12 {
    LONG refs;
@@ -147,7 +149,7 @@ vgpu_blt12_enabled(void)
 BOOL
 vgpuBlt12Wanted(const PTRITON12_RESOURCE src)
 {
-   return vgpu_blt12_enabled() && src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM && src->Desc.SampleDesc.Count == 1 &&
+   return vgpu_blt12_enabled() && src->Desc.Format == DXGI_FORMAT_B8G8R8X8_UNORM &&
           src->Desc.ResourceType == D3D12DDI_RT_TEXTURE2D && src->Desc.DepthOrArraySize == 1 &&
           src->Desc.MipLevels <= 1 && src->Desc.Width && src->Desc.Width <= UINT_MAX / 4 &&
           src->Desc.Height;
@@ -194,6 +196,13 @@ vgpu_blt12_coherent_alloc(PTRITON12_DEVICE dev, UINT width, UINT height)
    return h;
 }
 
+/* The single-sample texture the readback copy reads. */
+static ID3D12Resource *
+vgpu_blt12_texture(const PTRITON12_RESOURCE src)
+{
+   return src->pResolved ? src->pResolved : src->pResource;
+}
+
 static struct vgpu_blt12 *
 vgpu_blt12_create(PTRITON12_DEVICE dev, PTRITON12_RESOURCE src)
 {
@@ -206,7 +215,8 @@ vgpu_blt12_create(PTRITON12_DEVICE dev, PTRITON12_RESOURCE src)
    b->height = src->Desc.Height;
 
    D3D12_RESOURCE_DESC tex;
-   src->pResource->lpVtbl->GetDesc(src->pResource, &tex); /* MinGW's macro returns the struct */
+   ID3D12Resource *res = vgpu_blt12_texture(src);
+   res->lpVtbl->GetDesc(res, &tex); /* MinGW's macro returns the struct */
    UINT rows;
    UINT64 rowSize, size;
    ID3D12Device_GetCopyableFootprints(dev->pDev, &tex, 0, 1, 0, &b->footprint, &rows, &rowSize, &size);
@@ -258,9 +268,12 @@ vgpuBlt12Record(PTRITON12_LIST l, PTRITON12_RESOURCE src, D3DKMT_HANDLE *phAlloc
    const UINT slot = b->next;
    b->next = (b->next + 1) % VGPU_BLT_SOURCE_RING;
 
+   if (src->pResolved)
+      t12RecordResolve(l->pList, src);
+
    D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-   from.pResource = src->pResource;
+   from.pResource = vgpu_blt12_texture(src);
    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
    to.PlacedFootprint = b->footprint;
    to.pResource = b->readback[slot];

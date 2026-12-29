@@ -44,7 +44,7 @@ index 94a72f4..b718166 100644
  
  /* Views keep the host desc they were created with, so recreating them after
 diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/triton12.h
-index 9eb6257..1e4b3aa 100644
+index 9eb6257..36f27de 100644
 --- a/src/virtio/neptune/triton/triton12.h
 +++ b/src/virtio/neptune/triton/triton12.h
 @@ -125,6 +125,7 @@ triton12Device(D3D12DDI_HDEVICE hDevice)
@@ -55,7 +55,18 @@ index 9eb6257..1e4b3aa 100644
  
  typedef struct TRITON12_DESCRIPTOR_HEAP
  {
-@@ -192,6 +193,11 @@ typedef struct TRITON12_RESOURCE
+@@ -175,6 +176,10 @@ typedef struct TRITON12_RESOURCE
+      * buffers, primaries (still shared directly) and textures never
+      * presented. */
+     ID3D12Resource              *pCompanion;
++    /* Multisampled source with a companion: its frame, resolved into a
++     * native single-sample texture.  Resolving straight into the companion
++     * scrambles the frame on NVIDIA: that image is LINEAR on the host. */
++    ID3D12Resource              *pResolved;
+     /* t12Present cannot build a companion for this present source: its
+      * shape has no shared surface, or the host refused the create.  Not
+      * retried; any other failure is retried at the next present. */
+@@ -192,6 +197,11 @@ typedef struct TRITON12_RESOURCE
       * a present source a companion in its place where the source's shape
       * allows one. */
      BOOL                         ResidencyOnlyAlloc;
@@ -67,7 +78,7 @@ index 9eb6257..1e4b3aa 100644
  } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
  
  typedef struct TRITON12_QUERYHEAP
-@@ -327,7 +333,7 @@ typedef struct TRITON12_LIST
+@@ -327,7 +337,7 @@ typedef struct TRITON12_LIST
       * recording entries do not QueryInterface per call.  IfaceTried marks
       * an index as resolved, NULL included.  A list records on one thread
       * at a time, so no lock. */
@@ -76,7 +87,7 @@ index 9eb6257..1e4b3aa 100644
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,8 +348,25 @@ typedef struct TRITON12_LIST
+@@ -342,8 +352,28 @@ typedef struct TRITON12_LIST
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
@@ -91,7 +102,10 @@ index 9eb6257..1e4b3aa 100644
  } TRITON12_LIST, *PTRITON12_LIST;
  
 +#ifdef VGPU_DXVK_INPROC
-+/* vgpu_d3d12_backend.c: blt presents of single-sample BGRX sources (D3D9On12) */
++/* tritonPresent12.c: resolve a multisampled src into src->pResolved */
++void    t12RecordResolve(ID3D12GraphicsCommandList *list, PTRITON12_RESOURCE src);
++
++/* vgpu_d3d12_backend.c: blt presents of BGRX sources (D3D9On12) */
 +BOOL    vgpuBlt12Wanted(const PTRITON12_RESOURCE src);
 +HRESULT vgpuBlt12Record(PTRITON12_LIST l, PTRITON12_RESOURCE src, D3DKMT_HANDLE *phAllocation);
 +void    vgpuBlt12Finish(PTRITON12_LIST l, BOOL gpuDone);
@@ -1190,7 +1204,7 @@ index 117e4b2..b165c5c 100644
  static void APIENTRY
  t12SetBackgroundProcessingMode0063(D3D12DDI_HDEVICE hDevice,
 diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/triton/tritonPresent12.c
-index 033c07f..acf8059 100644
+index 033c07f..145ce10 100644
 --- a/src/virtio/neptune/triton/tritonPresent12.c
 +++ b/src/virtio/neptune/triton/tritonPresent12.c
 @@ -111,6 +111,12 @@ triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
@@ -1214,7 +1228,67 @@ index 033c07f..acf8059 100644
  
  D3DKMT_HANDLE
  triton12AllocResidencyOnly(PTRITON12_DEVICE p, HANDLE hRTResource)
-@@ -480,7 +487,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -303,21 +310,13 @@ t12PollDrain(PTRITON12_QUEUE q, UINT64 v, DWORD timeoutMs)
+     return TRUE;
+ }
+ 
+-/* Fill src's companion from its frame.  A single-sample source is copied
+- * under implicit promotion (see t12PresentCompanionCopy).  A multisampled
+- * source is resolved: the companion is always single-sample, and the
++/* Resolve a multisampled src into its native single-sample texture.  The
+  * resolve states are not promotable, so both resources are transitioned
+  * explicitly and returned to PRESENT (COMMON), where the copy path also
+  * leaves the source. */
+-static void
+-t12RecordCompanionFill(ID3D12GraphicsCommandList *list,
+-                       PTRITON12_RESOURCE src)
++void
++t12RecordResolve(ID3D12GraphicsCommandList *list, PTRITON12_RESOURCE src)
+ {
+-    if (src->Desc.SampleDesc.Count <= 1) {
+-        ID3D12GraphicsCommandList_CopyResource(list, src->pCompanion,
+-                                               src->pResource);
+-        return;
+-    }
+     D3D12_RESOURCE_BARRIER b[2];
+     memset(b, 0, sizeof(b));
+     b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -326,11 +325,11 @@ t12RecordCompanionFill(ID3D12GraphicsCommandList *list,
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+     b[1] = b[0];
+-    b[1].Transition.pResource = src->pCompanion;
++    b[1].Transition.pResource = src->pResolved;
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RESOLVE_DEST;
+     ID3D12GraphicsCommandList_ResourceBarrier(list, 2, b);
+     ID3D12GraphicsCommandList_ResolveSubresource(
+-        list, src->pCompanion, 0, src->pResource, 0,
++        list, src->pResolved, 0, src->pResource, 0,
+         (DXGI_FORMAT)src->Desc.Format);
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+@@ -339,6 +338,20 @@ t12RecordCompanionFill(ID3D12GraphicsCommandList *list,
+     ID3D12GraphicsCommandList_ResourceBarrier(list, 2, b);
+ }
+ 
++/* Fill src's companion from its frame, under implicit promotion (see
++ * t12PresentCompanionCopy).  A multisampled source is resolved first: the
++ * companion is always single-sample. */
++static void
++t12RecordCompanionFill(ID3D12GraphicsCommandList *list,
++                       PTRITON12_RESOURCE src)
++{
++    if (src->pResolved)
++        t12RecordResolve(list, src);
++    ID3D12GraphicsCommandList_CopyResource(
++        list, src->pCompanion,
++        src->pResolved ? src->pResolved : src->pResource);
++}
++
+ /* ---------- companion present copy ----------
+  *
+  * Companion-backed back buffers (tritonResource12.c) render into a NATIVE
+@@ -480,7 +493,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
      if (src && src->pResource && !src->pCompanion && !src->CompanionFailed &&
          q->pDev && (src->ResidencyOnlyAlloc || !src->hKMAllocation)) {
          D3D12_RESOURCE_DESC desc;
@@ -1223,7 +1297,7 @@ index 033c07f..acf8059 100644
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -536,6 +543,16 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -536,6 +549,16 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
       * carries the frame's writes (a D3D11On12 swapchain records its clear,
       * update and draw there) would show the previous frame. */
      const BOOL blt = pArgs->Flags.Blt ? TRUE : FALSE;
@@ -1454,7 +1528,7 @@ index e47217f..5c52f90 100644
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
 diff --git a/src/virtio/neptune/triton/tritonResource12.c b/src/virtio/neptune/triton/tritonResource12.c
-index 2a23e5b..dd37234 100644
+index 2a23e5b..12baa37 100644
 --- a/src/virtio/neptune/triton/tritonResource12.c
 +++ b/src/virtio/neptune/triton/tritonResource12.c
 @@ -99,6 +99,9 @@ t12ResourceDesc(const D3D12DDIARG_CREATERESOURCE_0003 *pR,
@@ -1467,7 +1541,34 @@ index 2a23e5b..dd37234 100644
      pDesc->Flags = f;
  }
  
-@@ -660,6 +663,10 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
+@@ -251,7 +254,25 @@ triton12CreateCompanion(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
+     cd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+     cd.SampleDesc.Count = 1;
+     cd.SampleDesc.Quality = 0;
+-    HRESULT hr = ID3D12Device_CreateCommittedResource(
++    /* a multisampled desc reports the 4 MiB MSAA placement alignment, which
++     * is illegal for this single-sample texture; let the runtime choose */
++    cd.Alignment = 0;
++    HRESULT hr;
++    if (desc->SampleDesc.Count > 1 && !r->pResolved) {
++        hr = ID3D12Device_CreateCommittedResource(
++            p->pDev, props, D3D12_HEAP_FLAG_NONE, &cd,
++            D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource,
++            (void **)&r->pResolved);
++        if (FAILED(hr) || !r->pResolved) {
++            TR_LOG("12.CreateCompanion: resolve target FAILED 0x%08lx "
++                   "%llux%u fmt=%d", (unsigned long)hr,
++                   (unsigned long long)desc->Width, desc->Height,
++                   (int)desc->Format);
++            r->pResolved = NULL;
++            return FAILED(hr) ? hr : E_FAIL;
++        }
++    }
++    hr = ID3D12Device_CreateCommittedResource(
+         p->pDev, props, hf, &cd, D3D12_RESOURCE_STATE_COMMON, NULL,
+         &IID_ID3D12Resource, (void **)&r->pCompanion);
+     if (FAILED(hr) || !r->pCompanion) {
+@@ -660,10 +681,18 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
      PTRITON12_DEVICE p = triton12Device(hDevice);
      PTRITON12_HEAP h = (PTRITON12_HEAP)hHeap.pDrvPrivate;
      PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
@@ -1478,6 +1579,14 @@ index 2a23e5b..dd37234 100644
      if (r && r->pCompanion) {
          ID3D12Resource_Release(r->pCompanion);
          r->pCompanion = NULL;
+     }
++    if (r && r->pResolved) {
++        ID3D12Resource_Release(r->pResolved);
++        r->pResolved = NULL;
++    }
+     if (r && r->pResource) {
+         ID3D12Resource_Release(r->pResource);
+         r->pResource = NULL;
 diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
 index e2da5c4..e24b26f 100644
 --- a/src/virtio/virtio-gpu/wddm_hw.h

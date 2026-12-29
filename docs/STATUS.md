@@ -1041,3 +1041,27 @@ Benchmark scripts: tools/fusion-bench/bench.sh load|check|orbit (MCP tunnelled o
   recorded; the private back buffers stay). QEMU 10.2.1 also died during an in-place guest
   reboot; probably the abort logged on this host when the installer restarted the adapter ("attempt to add duplicate
   property 'blob[8]'", virtio-gpu-gl-device). The log of the second crash was not checked; a full shutdown avoids it.
+
+### D3D9 windows with anti-aliasing: multisampled back buffers presented nothing (2026-12-29)
+- Symptom (1.0.26340.12530 and 1.0.26360.2142): a D3D9 game with 4x MSAA renders, its window stays black. DXVK's own
+  `d3d9.dll` beside the game works, because it bypasses D3D9On12. `d3d9test` with 2, 4 or 8 samples reproduces it in
+  both bitnesses; stderr has "present: no companion for source ... samples=4 ...; it presents nothing".
+- Cause: t12Present gives such a source a single-sample companion and resolves into it, but
+  `triton12CreateCompanion` kept the source's desc, whose Alignment is the 4 MiB MSAA placement alignment.
+  vkd3d-proton refuses that for one sample (E_INVALIDARG), and the failure is latched.
+- Fix: the companion's Alignment is 0. A BGRX companion still cannot be the source of the KMD's copy, so
+  `vgpu_blt12` now takes multisampled sources too.
+- Resolving straight into the companion showed a scrambled frame (tiled data read as rows): the companion is a
+  LINEAR image on the host, and the resolve into it apparently writes the wrong layout on NVIDIA. The frame is
+  therefore resolved into a native single-sample texture (`pResolved`, `t12RecordResolve`) and copied from there,
+  on the companion path as well (other formats; that path was not run with MSAA).
+- `d3d9test` missed the scrambling because it presented a plain colour. It now also presents 192 differently coloured
+  tiles from a 640x480 back buffer and checks each on screen: 180 wrong with the direct resolve, 0 with the fix.
+- Tests (RTX 2070, 1.0.26360.2142 with both UMDs and both Venus ICDs rebuilt): `suite.ps1` 33 of 33, with six new
+  `d3d9test_*_msaa{2,4,8}` runs; 60 s at 4x: handles 242 -> 245, reserved address space flat; no Xid. The D3D9 game
+  that showed the bug renders correctly at 4x.
+- `suite.ps1` now wakes the display and keeps it on: a run that began after 5 idle minutes failed all eight d3d9test
+  window checks, because DWM had stopped composing.
+- Open: in the suite run before the final one, `d3d9leak_i686` (120 s, no MSAA) stopped in its present loop and was
+  killed at 180 s. Not reproduced in 15 runs of 30 s, three at a time, nor in the final suite run. The host was short
+  of disk bandwidth (io pressure "some" near 80 %); the cause is unknown.
