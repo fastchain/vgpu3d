@@ -1010,3 +1010,34 @@ Benchmark scripts: tools/fusion-bench/bench.sh load|check|orbit (MCP tunnelled o
 - Not tested with this build: the Intel code paths (no Intel host here), 3DMark, Fusion. PassMark 11.1 3D timed
   out with a black screen and no result on this VM, on 1.0.26340.12530 as well, so it says nothing about the
   build; the PassMark 12 Space Battle fix was verified only on the Arc host.
+
+### Xid 69 from Start search: row pitch of LINEAR shared images (2026-12-29)
+- Symptom (RTX 2070, host driver 595.84, 1920x1080 desktop, 1.0.26340.12530): Xid 69 (class c597, offset 0x274, data 4, ErrorCode a4)
+  seconds after login; the GPU process of Search's WebView2 then waits on a semaphore until Chromium replaces it
+  about 3 minutes later. Offset 0x274 is DRAW_VERTEX_ARRAY_BEGIN_END_B, i.e. a 4-vertex draw was rejected.
+- Cause: the panel is 961 pixels wide. NVIDIA's Vulkan driver gives a LINEAR modifier image a 32-byte aligned
+  row pitch (3872 here), but the hardware renders to pitch-linear targets only with a 128-byte aligned one (NVK
+  asserts the same). A plain D3D11 flip-model window reproduces it: width 960 (3840) and 985 (3968) run, 961
+  (3872) hangs on the first frame. Back buffers already had private storage, so the draw that failed was
+  presumably the copy into the shared companion.
+- Fix (Venus, `vn_image_vgpu_row_pitch`): on NVIDIA hosts, images whose pitch would be misaligned are created with
+  an explicit LINEAR layout and the pitch rounded up to 128; if the host refuses, it chooses as before. Exporter and
+  importer compute the same value, so the 64- and 32-bit ICDs must be updated together.
+- Checked with both ICDs swapped into the installed 1.0.26340.12530: Search works right after login without an
+  Xid; windows 961, 976, 1000, 1367, 333 and 1919 wide run; 961, 333, 1367 and 960 wide textures shared between
+  64- and 32-bit processes match in every pixel (sharetest is only 64 wide and never padded); regression suite 24
+  of 24 run (gltest, gltest32 and vkcompute32 were not built).
+- Repeated on 1.0.26360.2142: the release package with both ICDs rebuilt from the merged tree, installed with
+  `install.ps1`. Regression suite 27 of 27; windows 333, 961, 976, 985, 1000, 1367 and 1919 wide run; the same shared
+  widths match in all four bitness pairs; Search works after login; no Xid. `WsiDxgi`=0 was set, so Vulkan/GL windows
+  used the GDI path, not the default DXGI one. On QEMU 10.2.1 the install's adapter restart killed the VM and the
+  next boot had Code 37 (guard = 2); resetting `VgpuBootGuard` and a full shutdown fixed it.
+- VS Code (Electron) showed a blank window from the same bug: with the original ICDs, Xid 69 came 3 s after its GPU
+  process started, at offset 0x26c with data 0x2a (DRAW_INDEX_BUFFER_BEGIN_END_B, a 42-index draw), same ErrorCode a4.
+  The host context is then dead, so the window stays blank at any size, F11 included, until that GPU process
+  restarts. With the fixed ICDs it renders. A D3D9 game (D3D9On12) presented fine with either
+  while its anti-aliasing was off; with it on, its window is black, a separate bug.
+- Open: whether the November Fusion and fullscreen Xid 69 cases had the same cause (their pitches were not
+  recorded; the private back buffers stay). QEMU 10.2.1 also died during an in-place guest
+  reboot; probably the abort logged on this host when the installer restarted the adapter ("attempt to add duplicate
+  property 'blob[8]'", virtio-gpu-gl-device). The log of the second crash was not checked; a full shutdown avoids it.

@@ -2209,27 +2209,57 @@ index 2b9b1b5..7407564 100644
  vn_feedback_cmd_pools_fini(struct vn_device *dev);
  
 diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
-index 584ccb8..27dd970 100644
+index 584ccb8..8e854df 100644
 --- a/src/virtio/vulkan/vn_image.c
 +++ b/src/virtio/vulkan/vn_image.c
-@@ -558,21 +558,67 @@ struct vn_image_create_info {
+@@ -558,21 +558,111 @@ struct vn_image_create_info {
     VkImageStencilUsageCreateInfo stencil;
     VkImageDrmFormatModifierListCreateInfoEXT modifier_list;
     VkImageDrmFormatModifierExplicitCreateInfoEXT modifier_explicit;
 +   /* vgpu: optimal image that cannot be made LINEAR: created without external
 +    * memory (not shareable) */
 +   bool vgpu_not_shareable;
++   /* vgpu: plane layout of modifier_explicit, see vn_image_vgpu_row_pitch */
++   VkSubresourceLayout vgpu_layout;
  };
  
++/* vgpu: NVIDIA renders to a pitch-linear color target only when its row pitch
++ * is a multiple of 128 bytes, but its Vulkan driver lays out LINEAR modifier
++ * images with 32-byte aligned rows.  The first draw into e.g. a 961 pixel wide
++ * BGRA8 image (3872 bytes) then raises a graphics class error (Xid 69) that
++ * kills the host context.  Returns the row pitch to request for such an image,
++ * or 0 to let the host choose.  Exporter and importer both get here with the
++ * same image parameters, so they agree on the layout.
++ */
++static VkDeviceSize
++vn_image_vgpu_row_pitch(const struct vn_device *dev,
++                        const VkImageCreateInfo *create_info)
++{
++   if (!DETECT_OS_WINDOWS ||
++       dev->physical_device->renderer_driver_id !=
++          VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
++       vk_format_get_plane_count(create_info->format) != 1)
++      return 0;
++
++   const VkDeviceSize row_size =
++      (VkDeviceSize)DIV_ROUND_UP(create_info->extent.width,
++                                 vk_format_get_blockwidth(create_info->format)) *
++      vk_format_get_blocksize(create_info->format);
++   const VkDeviceSize pitch = align64(row_size, 128);
++   return align64(row_size, 32) == pitch ? 0 : pitch;
++}
++
  static const VkImageCreateInfo *
  vn_image_fix_create_info(
     const VkImageCreateInfo *create_info,
 +   bool force_not_shareable,
++   VkDeviceSize vgpu_row_pitch,
     const VkExternalMemoryHandleTypeFlagBits renderer_handle_type,
     struct vn_image_create_info *local_info)
  {
     local_info->create = *create_info;
 +   local_info->vgpu_not_shareable = false;
++   local_info->vgpu_layout = (VkSubresourceLayout){ 0 };
     VkBaseOutStructure *cur = (void *)&local_info->create;
  
 +#if DETECT_OS_WINDOWS
@@ -2260,14 +2290,28 @@ index 584ccb8..27dd970 100644
 +       !vk_find_struct_const(create_info->pNext,
 +                             IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT)) {
 +      local_info->create.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-+      local_info->modifier_list = (VkImageDrmFormatModifierListCreateInfoEXT){
-+         .sType =
-+            VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
-+         .drmFormatModifierCount = 1,
-+         .pDrmFormatModifiers = &vgpu_linear_modifier,
-+      };
-+      cur->pNext = (void *)&local_info->modifier_list;
-+      cur = (void *)&local_info->modifier_list;
++      if (vgpu_row_pitch) {
++         local_info->vgpu_layout.rowPitch = vgpu_row_pitch;
++         local_info->modifier_explicit =
++            (VkImageDrmFormatModifierExplicitCreateInfoEXT){
++               .sType =
++                  VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
++               .drmFormatModifier = vgpu_linear_modifier,
++               .drmFormatModifierPlaneCount = 1,
++               .pPlaneLayouts = &local_info->vgpu_layout,
++            };
++         cur->pNext = (void *)&local_info->modifier_explicit;
++         cur = (void *)&local_info->modifier_explicit;
++      } else {
++         local_info->modifier_list = (VkImageDrmFormatModifierListCreateInfoEXT){
++            .sType =
++               VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++            .drmFormatModifierCount = 1,
++            .pDrmFormatModifiers = &vgpu_linear_modifier,
++         };
++         cur->pNext = (void *)&local_info->modifier_list;
++         cur = (void *)&local_info->modifier_list;
++      }
 +   }
 +#endif
 +
@@ -2280,7 +2324,7 @@ index 584ccb8..27dd970 100644
           memcpy(&local_info->external, src, sizeof(local_info->external));
           local_info->external.handleTypes = renderer_handle_type;
           next = &local_info->external;
-@@ -686,13 +732,40 @@ vn_CreateImage(VkDevice device,
+@@ -686,13 +776,55 @@ vn_CreateImage(VkDevice device,
  #endif
     } else {
        struct vn_image_create_info local_info;
@@ -2292,10 +2336,24 @@ index 584ccb8..27dd970 100644
 +            pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL))) {
           pCreateInfo = vn_image_fix_create_info(
 -            pCreateInfo, renderer_handle_type, &local_info);
-+            pCreateInfo, false, renderer_handle_type, &local_info);
++            pCreateInfo, false, vn_image_vgpu_row_pitch(dev, orig_info),
++            renderer_handle_type, &local_info);
        }
  
        result = vn_image_create(dev, pCreateInfo, alloc, &img);
++      /* vgpu: the host refused the padded row pitch: let it choose */
++      if ((result == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT ||
++           result == VK_ERROR_FORMAT_NOT_SUPPORTED) &&
++          pCreateInfo == &local_info.create &&
++          local_info.vgpu_layout.rowPitch) {
++         vn_log(dev->instance,
++                "vgpu: host refused row pitch %" PRIu64 " for fmt=%d %ux%u (%d)",
++                (uint64_t)local_info.vgpu_layout.rowPitch, orig_info->format,
++                orig_info->extent.width, orig_info->extent.height, result);
++         pCreateInfo = vn_image_fix_create_info(
++            orig_info, false, 0, renderer_handle_type, &local_info);
++         result = vn_image_create(dev, pCreateInfo, alloc, &img);
++      }
 +      /* vgpu: the host has no linear layout for some formats/usages it was
 +       * rewritten to (block-compressed textures, some storage usages) and
 +       * fails with VK_ERROR_FORMAT_NOT_SUPPORTED, which vkd3d-proton turns
@@ -2303,7 +2361,7 @@ index 584ccb8..27dd970 100644
 +       * optimal and not shareable, like the multi-mip/MSAA case. */
 +      if (DETECT_OS_WINDOWS && result == VK_ERROR_FORMAT_NOT_SUPPORTED &&
 +          pCreateInfo == &local_info.create && !local_info.vgpu_not_shareable) {
-+         pCreateInfo = vn_image_fix_create_info(orig_info, true,
++         pCreateInfo = vn_image_fix_create_info(orig_info, true, 0,
 +                                                renderer_handle_type,
 +                                                &local_info);
 +         result = vn_image_create(dev, pCreateInfo, alloc, &img);
@@ -2313,11 +2371,12 @@ index 584ccb8..27dd970 100644
 +         img->vgpu_not_shareable = local_info.vgpu_not_shareable;
 +         if (VN_DEBUG(INIT))
 +            vn_log(dev->instance,
-+                   "vgpu: shareable image fmt=%d %ux%u samples=%d mips=%u layers=%u usage=0x%x -> %s",
++                   "vgpu: shareable image fmt=%d %ux%u samples=%d mips=%u layers=%u usage=0x%x pitch=%" PRIu64 " -> %s",
 +                   local_info.create.format, local_info.create.extent.width,
 +                   local_info.create.extent.height, local_info.create.samples,
 +                   local_info.create.mipLevels, local_info.create.arrayLayers,
 +                   local_info.create.usage,
++                   (uint64_t)local_info.vgpu_layout.rowPitch,
 +                   local_info.vgpu_not_shareable ? "optimal, not shareable" : "LINEAR");
 +      }
     }
