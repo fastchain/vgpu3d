@@ -73,7 +73,7 @@ Vulkan → vulkan-1 ────────────────┘     → 
 - Host-side: `build/run_tests.sh` (ABI struct-layout test, clang) and `tests/abi32/check.sh` (32- vs 64-bit DWARF
   layout of `wddm_hw.h`).
 - Guest test programs (`src/umd/*`): `build/build_tests.sh` → `out/tests64/` (64- and 32-bit), plus `gltest` from
-  `build_gl.sh`. The whole regression suite is `tools/windows/suite.ps1` (27 tests, a PASS/FAIL table, screenshots
+  `build_gl.sh`. The whole regression suite is `tools/windows/suite.ps1` (33 tests, a PASS/FAIL table, screenshots
   of the windowed tests): copy the exes to `C:\vgpu\suite` and run it with `tools/vgpu-job.sh` (below).
   `d3d9test` checks the composed screen inside its window, so it catches frames that render but never reach DWM.
 
