@@ -1,5 +1,5 @@
 diff --git a/src/virtio/neptune/triton/triton.h b/src/virtio/neptune/triton/triton.h
-index 94a72f4..b718166 100644
+index 94a72f4..0db9a92 100644
 --- a/src/virtio/neptune/triton/triton.h
 +++ b/src/virtio/neptune/triton/triton.h
 @@ -247,7 +247,13 @@ typedef struct TRITON_DEVICE {
@@ -16,7 +16,17 @@ index 94a72f4..b718166 100644
  
  /* Defines a CalcPrivate*Size DDI whose private object has a fixed size. */
  #define TR_CALC_PRIVATE_SIZE(name, type, ...)                          \
-@@ -338,6 +344,26 @@ typedef struct TRITON_RESOURCE {
+@@ -319,6 +325,9 @@ typedef struct TRITON_RESOURCE {
+      * textures and primaries; 0 otherwise).  Owned by the creator;
+      * consumers leave it 0 (the runtime owns their opened allocation). */
+     D3DKMT_HANDLE          hKMAllocation;
++    /* vgpu: the allocation an opened resource was opened from; the open is
++     * given back with the resource (tritonDestroyResource). */
++    D3DKMT_HANDLE          hOpenedAllocation;
+ 
+     /* TRUE when the resource is shared (creator) or opened (consumer). */
+     BOOL                   IsShared;
+@@ -338,6 +347,26 @@ typedef struct TRITON_RESOURCE {
  
      /* Head of the intrusive list of live views wrapping this resource. */
      TRITON_VIEWLINK       *pViewList;
@@ -44,7 +54,7 @@ index 94a72f4..b718166 100644
  
  /* Views keep the host desc they were created with, so recreating them after
 diff --git a/src/virtio/neptune/triton/triton12.h b/src/virtio/neptune/triton/triton12.h
-index 9eb6257..1e4b3aa 100644
+index 9eb6257..596a8d9 100644
 --- a/src/virtio/neptune/triton/triton12.h
 +++ b/src/virtio/neptune/triton/triton12.h
 @@ -125,6 +125,7 @@ triton12Device(D3D12DDI_HDEVICE hDevice)
@@ -55,11 +65,25 @@ index 9eb6257..1e4b3aa 100644
  
  typedef struct TRITON12_DESCRIPTOR_HEAP
  {
-@@ -192,6 +193,11 @@ typedef struct TRITON12_RESOURCE
+@@ -145,6 +146,8 @@ typedef struct TRITON12_HEAP
+      * buffer; 0 when the heap+buffer shape carried the allocation on the
+      * buffer resource instead. */
+     D3DKMT_HANDLE                hKMAllocation;
++    /* vgpu: the runtime resource that placeholder was allocated for */
++    D3D12DDI_HRTRESOURCE         hRTResource;
+ } TRITON12_HEAP, *PTRITON12_HEAP;
+ 
+ typedef struct TRITON12_RESOURCE
+@@ -192,6 +195,16 @@ typedef struct TRITON12_RESOURCE
       * a present source a companion in its place where the source's shape
       * allows one. */
      BOOL                         ResidencyOnlyAlloc;
 +#ifdef VGPU_DXVK_INPROC
++    /* vgpu: the runtime's allocation of a resource opened from another
++     * device (t12OpenHeapAndResource).  It is reported as the resource's
++     * allocation, and the open is given back with the resource by naming
++     * the runtime resource (t12DestroyHeapAndResource). */
++    D3DKMT_HANDLE                hOpenedAllocation;
 +    /* Blt presents of this source through coherent virgl allocations
 +     * (vgpu_d3d12_backend.c); NULL until its first such present. */
 +    struct vgpu_blt12           *VgpuBlt;
@@ -67,7 +91,32 @@ index 9eb6257..1e4b3aa 100644
  } TRITON12_RESOURCE, *PTRITON12_RESOURCE;
  
  typedef struct TRITON12_QUERYHEAP
-@@ -327,7 +333,7 @@ typedef struct TRITON12_LIST
+@@ -264,6 +277,24 @@ typedef struct TRITON12_QUEUE
+     ID3D12GraphicsCommandList   *pCopyList;
+     UINT                         CopyIdx;
+     BOOL                         CopyRigDead; /* build failed; don't retry */
++#ifdef VGPU_DXVK_INPROC
++    /* vgpu: the gate keeper (tritonQueue12.c).  ExecuteCommandLists opens a
++     * gate in the KMD for each batch and returns; the keeper releases the
++     * gate once the drain fence has reached the batch's value.  The ledger
++     * lists the open gates, oldest first.  Keeper is NULL when the KMD has
++     * no gates user mode can release: the queue then waits for each batch
++     * on the CPU. */
++#define VGPU_GATE_LEDGER 256
++    struct vgpu_gate_keeper {
++        HANDLE           Thread;
++        HANDLE           GateOpened;   /* auto-reset: the ledger got an entry, or Stop */
++        HANDLE           DrainReached; /* auto-reset: the drain fence reached the awaited value */
++        CRITICAL_SECTION LedgerLock;
++        struct { UINT64 DrainValue, Token; } Ledger[VGPU_GATE_LEDGER];
++        UINT             LedgerHead, LedgerCount;
++        BOOL             Stop;
++    }                           *Keeper;
++#endif
+ } TRITON12_QUEUE, *PTRITON12_QUEUE;
+ 
+ /* A 64-bit value another thread updates: a plain load can tear on x86.
+@@ -327,7 +358,7 @@ typedef struct TRITON12_LIST
       * recording entries do not QueryInterface per call.  IfaceTried marks
       * an index as resolved, NULL included.  A list records on one thread
       * at a time, so no lock. */
@@ -76,7 +125,7 @@ index 9eb6257..1e4b3aa 100644
      UINT                         IfaceTried;
      PTRITON12_DEVICE             pDev;
      /* Recording-thread stamp, kept only under
-@@ -342,8 +348,25 @@ typedef struct TRITON12_LIST
+@@ -342,8 +373,25 @@ typedef struct TRITON12_LIST
       * list). */
      UINT                         ApiType;
      BOOL                         AwaitingReset;
@@ -102,6 +151,33 @@ index 9eb6257..1e4b3aa 100644
  /* Each object family installs its own slots into the tables the runtime
   * hands to pfnFillDDITable. */
  void triton12InstallDescriptorFuncs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *t);
+@@ -353,7 +401,15 @@ void triton12InstallQueueFuncs(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *t);
+ /* Park the queue's kernel context behind the GPU completion of everything
+  * submitted to its host queue so far (see tritonQueue12.c).  FALSE when no
+  * gate packet was submitted, so nothing holds the context back. */
+-BOOL triton12QueueGate(PTRITON12_QUEUE q);
++/* Gate the batch just executed, so the runtime's fence signals that follow it
++ * wait for the GPU.  *pDrainValue is the drain-fence value that ends the
++ * batch (0 when none was signalled).  FALSE: no gate holds them. */
++BOOL triton12QueueGate(PTRITON12_QUEUE q, UINT64 *pDrainValue);
++#ifdef VGPU_DXVK_INPROC
++/* Wait on the CPU until the queue's work up to drainValue is done.  FALSE
++ * when it is not after timeoutMs, or the device was removed. */
++BOOL vgpuQueue12WorkDone(PTRITON12_QUEUE q, UINT64 drainValue, DWORD timeoutMs);
++#endif
+ void triton12InstallListDeviceFuncs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *t);
+ void triton12InstallListFuncs(D3D12DDI_COMMAND_LIST_FUNCS_3D_0022 *t);
+ void triton12InstallPipelineFuncs(D3D12DDI_DEVICE_FUNCS_CORE_0022 *t);
+@@ -404,7 +460,8 @@ BOOL triton12RegisterResidencyAlloc(PTRITON12_DEVICE p, PTRITON12_RESOURCE r);
+ /* Free a KM allocation this driver minted with pfnAllocateCb (shared blob
+  * or residency-only placeholder) and clear *phAllocation.  The runtime does
+  * not free driver-minted allocations with the resource. */
+-void triton12DeallocateKM(PTRITON12_DEVICE p, D3DKMT_HANDLE *phAllocation);
++void triton12DeallocateKM(PTRITON12_DEVICE p, HANDLE hRTResource,
++                          D3DKMT_HANDLE *phAllocation);
+ 
+ /* Give r a shared linear companion surface whose blob backs its KM
+  * allocation (the present copies the frame into it); desc/props are
 diff --git a/src/virtio/neptune/triton/tritonDDI.c b/src/virtio/neptune/triton/tritonDDI.c
 index f012201..582dd86 100644
 --- a/src/virtio/neptune/triton/tritonDDI.c
@@ -1190,10 +1266,51 @@ index 117e4b2..b165c5c 100644
  static void APIENTRY
  t12SetBackgroundProcessingMode0063(D3D12DDI_HDEVICE hDevice,
 diff --git a/src/virtio/neptune/triton/tritonPresent12.c b/src/virtio/neptune/triton/tritonPresent12.c
-index 033c07f..acf8059 100644
+index 033c07f..3fee215 100644
 --- a/src/virtio/neptune/triton/tritonPresent12.c
 +++ b/src/virtio/neptune/triton/tritonPresent12.c
-@@ -111,6 +111,12 @@ triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
+@@ -24,16 +24,28 @@
+                            * listener) still leave evidence */
+ #include "tritonPresentTiming.h"
+ 
++/* vgpu: hRTResource names the runtime resource the allocation was made for,
++ * when that resource is going away with it: the kernel made a resource
++ * object around the allocation, and deallocating by allocation handle alone
++ * leaves that object behind -- for a shared allocation with the section and
++ * the mapped view that back it -- until the device goes.  NULL deallocates
++ * the one allocation and keeps the resource (a placeholder being replaced,
++ * an allocation made for no resource). */
+ void
+-triton12DeallocateKM(PTRITON12_DEVICE p, D3DKMT_HANDLE *phAllocation)
++triton12DeallocateKM(PTRITON12_DEVICE p, HANDLE hRTResource,
++                     D3DKMT_HANDLE *phAllocation)
+ {
+     if (!p || !phAllocation || !*phAllocation)
+         return;
+     if (p->pUMCallbacks && p->pUMCallbacks->pfnDeallocateCb) {
+         D3D12DDICB_DEALLOCATE_0022 da;
+         memset(&da, 0, sizeof(da));
+-        da.NumAllocations = 1;
+-        da.HandleList     = phAllocation;
++        if (hRTResource) {
++            da.hResource = hRTResource;
++        } else {
++            da.NumAllocations = 1;
++            da.HandleList     = phAllocation;
++        }
+         HRESULT hr = p->pUMCallbacks->pfnDeallocateCb(p->hRTDevice, &da);
+         if (FAILED(hr))
+             TR_LOG("12.dealloc: pfnDeallocateCb(alloc=0x%x) failed 0x%08lx",
+@@ -96,7 +108,7 @@ triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
+         return FALSE;
+     }
+     /* A residency-only placeholder being replaced by the real export. */
+-    triton12DeallocateKM(p, &r->hKMAllocation);
++    triton12DeallocateKM(p, NULL, &r->hKMAllocation);
+     r->hKMAllocation = ai.hAllocation;
+     tritonKmRequestResidency(&p->Km, ai.hAllocation);
+     TR_LOG_HOT("12.shared: exporter blob_id=0x%llx alloc=0x%x %llux%u primary=%d",
+@@ -111,6 +123,12 @@ triton12RegisterSharedBlob(PTRITON12_DEVICE p, PTRITON12_RESOURCE r,
   * bits 62/63 clear for the KMD's namespaces; bit 31 of the counter word
   * separates this minter from the transport's (npt_mint_alloc_cookie) in
   * the same process. */
@@ -1206,7 +1323,7 @@ index 033c07f..acf8059 100644
  static ULONGLONG
  t12MintAllocCookie(void)
  {
-@@ -118,6 +124,7 @@ t12MintAllocCookie(void)
+@@ -118,6 +136,7 @@ t12MintAllocCookie(void)
      return ((ULONGLONG)GetCurrentProcessId() << 32) | 0x80000000ull |
             ((ULONG)InterlockedIncrement(&counter) & 0x7fffffffu);
  }
@@ -1214,7 +1331,19 @@ index 033c07f..acf8059 100644
  
  D3DKMT_HANDLE
  triton12AllocResidencyOnly(PTRITON12_DEVICE p, HANDLE hRTResource)
-@@ -480,7 +487,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -199,6 +218,11 @@ t12CheckResourceAllocationHandle(D3D12DDI_HDEVICE hDevice,
+     PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
+     if (!p || !r)
+         return 0;
++#ifdef VGPU_DXVK_INPROC
++    /* vgpu: an opened resource already has the allocation it was opened from */
++    if (r->hOpenedAllocation)
++        return r->hOpenedAllocation;
++#endif
+     /* Replace a residency-only placeholder with a real export. */
+     if (!r->hKMAllocation || r->ResidencyOnlyAlloc) {
+         if (triton12RegisterSharedBlob(p, r, FALSE, NULL))
+@@ -480,7 +504,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
      if (src && src->pResource && !src->pCompanion && !src->CompanionFailed &&
          q->pDev && (src->ResidencyOnlyAlloc || !src->hKMAllocation)) {
          D3D12_RESOURCE_DESC desc;
@@ -1223,7 +1352,7 @@ index 033c07f..acf8059 100644
          HRESULT hr = E_INVALIDARG;
          BOOL resolvable = desc.SampleDesc.Count <= 1;
          if (!resolvable) {
-@@ -536,6 +543,16 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+@@ -536,6 +560,16 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
       * carries the frame's writes (a D3D11On12 swapchain records its clear,
       * update and draw there) would show the previous frame. */
      const BOOL blt = pArgs->Flags.Blt ? TRUE : FALSE;
@@ -1240,6 +1369,24 @@ index 033c07f..acf8059 100644
      if (src && src->pCompanion && src->pResource) {
          if (blt && l && l->pList && !l->AwaitingReset) {
              t12RecordCompanionFill(l->pList, src);
+@@ -548,7 +582,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+              * Without a gate nothing parks the kernel present, so wait on
+              * the CPU for the drain value already signalled behind the copy
+              * instead. */
+-            if (blt && !triton12QueueGate(q) && q->pDrainFence &&
++            if (blt && !triton12QueueGate(q, NULL) && q->pDrainFence &&
+                 !t12PollDrain(q, t12Load64(&q->DrainVisible), 1000))
+                 npt_log("present: blt copy not done after 1s (v=%llu "
+                         "done=%llu); presenting anyway",
+@@ -565,7 +599,7 @@ t12Present(D3D12DDI_HCOMMANDLIST hList, D3D12DDI_HCOMMANDQUEUE hQueue,
+      * the runtime executes between this DDI and the kernel present, after
+      * any arm issued now.  Its order comes from the queue gate instead:
+      * that ExecuteCommandLists submits a gate packet parked until the GPU
+-     * has retired the list, and the KMD runs one DMA packet at a time, so
++     * has retired the list, and the KMD runs one DMA packet of a node at a time, so
+      * the blt packet's host copy cannot start before the frame is done.
+      *
+      * Arm the render->flip token for this frame, then wait for it.
 diff --git a/src/virtio/neptune/triton/tritonQuery.c b/src/virtio/neptune/triton/tritonQuery.c
 index 03eb4d1..8da7557 100644
 --- a/src/virtio/neptune/triton/tritonQuery.c
@@ -1292,69 +1439,393 @@ index 03eb4d1..8da7557 100644
      for (unsigned j = 0; j < 7 && group[j] != DXGI_FORMAT_UNKNOWN; j++) {
          if (tritonMsaaForbidden(group[j]))
 diff --git a/src/virtio/neptune/triton/tritonQueue12.c b/src/virtio/neptune/triton/tritonQueue12.c
-index c658197..6516fb5 100644
+index c658197..f7af379 100644
 --- a/src/virtio/neptune/triton/tritonQueue12.c
 +++ b/src/virtio/neptune/triton/tritonQueue12.c
-@@ -288,6 +288,33 @@ triton12QueueGate(PTRITON12_QUEUE q)
-         return FALSE;
+@@ -64,6 +64,11 @@ t12CalcPrivateCommandQueueSize(D3D12DDI_HDEVICE hDevice,
+ static HRESULT APIENTRY
+ t12CreateCommandQueue(D3D12DDI_HDEVICE hDevice,
+                       const D3D12DDIARG_CREATECOMMANDQUEUE_0001 *pArgs);
++#ifdef VGPU_DXVK_INPROC
++static BOOL vgpuGateKeeperWanted(PTRITON12_DEVICE p);
++static void vgpuGateKeeperStart(PTRITON12_QUEUE q);
++static void vgpuGateKeeperStop(PTRITON12_QUEUE q);
++#endif
+ 
+ static HRESULT
+ t12CreateCommandQueueWithPriority(D3D12DDI_HDEVICE hDevice,
+@@ -96,6 +101,14 @@ t12CreateCommandQueueWithPriority(D3D12DDI_HDEVICE hDevice,
+         D3DDDICB_CREATECONTEXTVIRTUAL ctx;
+         memset(&ctx, 0, sizeof(ctx));
+         ctx.NodeOrdinal = 0;
++#ifdef VGPU_DXVK_INPROC
++        /* vgpu: a queue whose gates the keeper releases lives on the KMD's
++         * gate node: a held gate must not hold back the node its own work
++         * travels on. */
++        const BOOL gateNode = vgpuGateKeeperWanted(p);
++        if (gateNode)
++            ctx.NodeOrdinal = VIOGPU_NODE_GATE;
++#endif
+         ctx.EngineAffinity = 1;
+         HRESULT chr = p->pUMCallbacks->pfnCreateContextVirtualCb(
+             pArgs->hRTCommandQueue, &ctx);
+@@ -107,6 +120,10 @@ t12CreateCommandQueueWithPriority(D3D12DDI_HDEVICE hDevice,
+             return chr;
+         }
+         q->hKMContext = ctx.hContext;
++#ifdef VGPU_DXVK_INPROC
++        if (gateNode)
++            vgpuGateKeeperStart(q);
++#endif
+     }
+ 
+     /* Per-queue drain fence for the monitored-fence gates (see
+@@ -213,6 +230,10 @@ t12DestroyCommandQueue(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
+         LeaveCriticalSection(&p->QueueLock);
      }
  
 +#ifdef VGPU_DXVK_INPROC
-+    /* vgpu: the D3D12 device is vkd3d-proton in this process, with no host
-+     * side to retire a kernel gate token.  Wait here until the work behind
-+     * the drain value has completed, so the runtime's fence signals that
-+     * follow this submission never run early.  (A UMD-fired kernel gate was
-+     * tried: the parked GATE packet stalls the work it waits for until the
-+     * KMD deadline, GravityMark D3D12 133 -> 17 fps.) */
-+    {
++    /* Before the context goes: the keeper releases what is still held. */
++    vgpuGateKeeperStop(q);
++#endif
+     if (q->hKMContext && p && p->pUMCallbacks &&
+         p->pUMCallbacks->pfnDestroyContextCb) {
+         D3DDDICB_DESTROYCONTEXT dc;
+@@ -269,34 +290,203 @@ t12DestroyCommandQueue(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
+  * fires, so dxgkrnl's fence packets (and CPU waiters/GetCompletedValue)
+  * only observe values the GPU truly reached.
+  */
+-BOOL
+-triton12QueueGate(PTRITON12_QUEUE q)
++#ifdef VGPU_DXVK_INPROC
++/* ---------- vgpu: the gate keeper ----------
++ *
++ * The D3D12 device is vkd3d-proton in this process, so nothing on the host
++ * fires a gate token.  What knows when a batch is done is the queue's drain
++ * fence.  ExecuteCommandLists therefore opens a gate in the KMD
++ * (VIOGPU_GATE_OPEN), submits the gate packet that holds the runtime's fence
++ * signals, notes the gate in the queue's ledger and returns, as a native
++ * driver's ExecuteCommandLists does.  The queue's keeper thread waits for
++ * the drain fence and releases the gates in order (VIOGPU_GATE_RELEASE).
++ * While the work runs it tells the KMD so every 400 ms; the KMD completes a
++ * held gate early when it hears nothing for its deadline, so a keeper that
++ * died cannot hold a packet into dxgkrnl's timeout.
++ *
++ * VGPU_D3D12_CPU_GATE=1 keeps the wait on the CPU inside
++ * ExecuteCommandLists, as before. */
++
++#define VGPU_GATE_KEEPER_ALIVE_MS 400
++
++static BOOL
++vgpuGateRelease(PTRITON12_QUEUE q, UINT64 upToToken, ULONG outcome)
+ {
+-    if (!q->pDrainFence || !q->hKMContext || !q->pDev ||
+-        !q->pDev->KTCallbacks.pfnSubmitCommandCb) {
+-        static LONG miss;
+-        if (miss < 4) { InterlockedIncrement(&miss);
+-            TR_LOG("12.QueueGate: UNGATED queue %p (no fence/ctx/cb)", (void *)q); }
++    VIOGPU_ESCAPE esc;
++    memset(&esc, 0, sizeof(esc));
++    esc.Type = VIOGPU_GATE_RELEASE;
++    esc.DataLength = sizeof(esc.GateRelease);
++    esc.GateRelease.Queue = (ULONGLONG)(uintptr_t)q;
++    esc.GateRelease.UpToToken = upToToken;
++    esc.GateRelease.Outcome = outcome;
++    return SUCCEEDED(tritonKmEscape(&q->pDev->Km, &esc));
++}
++
++/* Whether this device's queues get a keeper: the KMD must have gates user
++ * mode releases (an older one fails the escape). */
++static BOOL
++vgpuGateKeeperWanted(PTRITON12_DEVICE p)
++{
++    char off[8];
++    if (GetEnvironmentVariableA("VGPU_D3D12_CPU_GATE", off, sizeof(off)) && off[0] == '1')
+         return FALSE;
++    VIOGPU_ESCAPE esc;
++    memset(&esc, 0, sizeof(esc));
++    esc.Type = VIOGPU_GATE_RELEASE; /* names no gate */
++    esc.DataLength = sizeof(esc.GateRelease);
++    esc.GateRelease.Outcome = VIOGPU_GATE_WORK_RUNNING;
++    return SUCCEEDED(tritonKmEscape(&p->Km, &esc));
++}
++
++static DWORD WINAPI
++vgpuGateKeeperThread(void *arg)
++{
++    PTRITON12_QUEUE q = (PTRITON12_QUEUE)arg;
++    struct vgpu_gate_keeper *k = q->Keeper;
++    for (;;) {
++        EnterCriticalSection(&k->LedgerLock);
++        const BOOL stop = k->Stop;
++        const UINT open = k->LedgerCount;
++        const UINT64 oldestDrain = open ? k->Ledger[k->LedgerHead].DrainValue : 0;
++        const UINT64 newestToken =
++            open ? k->Ledger[(k->LedgerHead + open - 1) % VGPU_GATE_LEDGER].Token : 0;
++        LeaveCriticalSection(&k->LedgerLock);
++        if (!open) {
++            if (stop)
++                return 0;
++            WaitForSingleObject(k->GateOpened, INFINITE);
++            continue;
++        }
++
++        /* A removed device completes every fence with UINT64_MAX: the work
++         * will never be done, and the application learns of the removal the
++         * way it does on any driver, so nothing is held back for it. */
++        UINT64 reached = ID3D12Fence_GetCompletedValue(q->pDrainFence);
++        if (reached < oldestDrain && !stop) {
++            if (SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->pDrainFence, oldestDrain, k->DrainReached)))
++                WaitForSingleObject(k->DrainReached, VGPU_GATE_KEEPER_ALIVE_MS);
++            else
++                Sleep(1);
++            reached = ID3D12Fence_GetCompletedValue(q->pDrainFence);
++        }
++        if (reached < oldestDrain && !stop) {
++            vgpuGateRelease(q, newestToken, VIOGPU_GATE_WORK_RUNNING);
++            continue;
++        }
++
++        /* Every gate whose batch is done, in one release.  A stopping queue
++         * releases them all: its context is about to be destroyed. */
++        UINT64 upToToken = 0;
++        EnterCriticalSection(&k->LedgerLock);
++        while (k->LedgerCount && (stop || k->Ledger[k->LedgerHead].DrainValue <= reached)) {
++            upToToken = k->Ledger[k->LedgerHead].Token;
++            k->LedgerHead = (k->LedgerHead + 1) % VGPU_GATE_LEDGER;
++            k->LedgerCount--;
++        }
++        LeaveCriticalSection(&k->LedgerLock);
++        if (upToToken)
++            vgpuGateRelease(q, upToToken,
++                            reached == UINT64_MAX ? VIOGPU_GATE_DEVICE_REMOVED : VIOGPU_GATE_WORK_DONE);
+     }
++}
+ 
+-    UINT64 v;
+-    HRESULT hr = t12DrainSignal(q, &v);
+-    if (FAILED(hr)) {
+-        TR_LOG("12.QueueGate: drain Signal FAILED 0x%08lx v=%llu",
+-               (unsigned long)hr, (unsigned long long)v);
+-        return FALSE;
++static void
++vgpuGateKeeperStart(PTRITON12_QUEUE q)
++{
++    struct vgpu_gate_keeper *k = (struct vgpu_gate_keeper *)calloc(1, sizeof(*k));
++    if (!k)
++        return;
++    InitializeCriticalSection(&k->LedgerLock);
++    k->GateOpened = CreateEventW(NULL, FALSE, FALSE, NULL);
++    k->DrainReached = CreateEventW(NULL, FALSE, FALSE, NULL);
++    q->Keeper = k;
++    if (k->GateOpened && k->DrainReached)
++        k->Thread = CreateThread(NULL, 0, vgpuGateKeeperThread, q, 0, NULL);
++    if (!k->Thread) {
++        TR_LOG("12.GateKeeper: no keeper thread (%lu); the queue waits on the CPU",
++               (unsigned long)GetLastError());
++        if (k->GateOpened)
++            CloseHandle(k->GateOpened);
++        if (k->DrainReached)
++            CloseHandle(k->DrainReached);
++        DeleteCriticalSection(&k->LedgerLock);
++        free(k);
++        q->Keeper = NULL;
+     }
++}
+ 
+-    UINT64 kmdToken = 0;
+-    if (!npt_d3d12_ecl_gate_arm(q->pDrainFence, v, &kmdToken)) {
+-        static LONG armFail;
+-        if (armFail < 8) { InterlockedIncrement(&armFail);
+-            TR_LOG("12.QueueGate: gate arm FAILED v=%llu -- fences will run "
+-                   "EARLY for this batch", (unsigned long long)v); }
++static void
++vgpuGateKeeperStop(PTRITON12_QUEUE q)
++{
++    struct vgpu_gate_keeper *k = q->Keeper;
++    if (!k)
++        return;
++    EnterCriticalSection(&k->LedgerLock);
++    k->Stop = TRUE;
++    LeaveCriticalSection(&k->LedgerLock);
++    SetEvent(k->GateOpened);
++    SetEvent(k->DrainReached);
++    WaitForSingleObject(k->Thread, INFINITE);
++    CloseHandle(k->Thread);
++    CloseHandle(k->GateOpened);
++    CloseHandle(k->DrainReached);
++    DeleteCriticalSection(&k->LedgerLock);
++    free(k);
++    q->Keeper = NULL;
++}
++
++/* Open a gate for the batch that ends at drainValue and enter it in the
++ * ledger.  0: no gate (the ledger is full, or the KMD refused). */
++static UINT64
++vgpuGateOpen(PTRITON12_QUEUE q, UINT64 drainValue)
++{
++    struct vgpu_gate_keeper *k = q->Keeper;
++    UINT64 token = 0;
++    /* The ledger lock is held across the escape: tokens must enter the
++     * ledger in the order the KMD minted them. */
++    EnterCriticalSection(&k->LedgerLock);
++    if (k->LedgerCount < VGPU_GATE_LEDGER && !k->Stop) {
++        VIOGPU_ESCAPE esc;
++        memset(&esc, 0, sizeof(esc));
++        esc.Type = VIOGPU_GATE_OPEN;
++        esc.DataLength = sizeof(esc.GateOpen);
++        esc.GateOpen.Queue = (ULONGLONG)(uintptr_t)q;
++        if (SUCCEEDED(tritonKmEscape(&q->pDev->Km, &esc)) && esc.GateOpen.Token) {
++            token = esc.GateOpen.Token;
++            const UINT at = (k->LedgerHead + k->LedgerCount++) % VGPU_GATE_LEDGER;
++            k->Ledger[at].DrainValue = drainValue;
++            k->Ledger[at].Token = token;
++        }
++    }
++    LeaveCriticalSection(&k->LedgerLock);
++    if (token)
++        SetEvent(k->GateOpened);
++    return token;
++}
++
++BOOL
++vgpuQueue12WorkDone(PTRITON12_QUEUE q, UINT64 drainValue, DWORD timeoutMs)
++{
++    if (!q->pDrainFence)
+         return FALSE;
++    if (ID3D12Fence_GetCompletedValue(q->pDrainFence) < drainValue) {
 +        HANDLE evt = CreateEventW(NULL, FALSE, FALSE, NULL);
-+        if (evt && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->pDrainFence, v, evt)))
-+            WaitForSingleObject(evt, 5000);
++        if (evt && SUCCEEDED(ID3D12Fence_SetEventOnCompletion(q->pDrainFence, drainValue, evt)))
++            WaitForSingleObject(evt, timeoutMs);
 +        if (evt)
 +            CloseHandle(evt);
-+        /* A removed device completes every fence with UINT64_MAX, which
-+         * also wakes the wait above: that is not the work being done. */
-+        const UINT64 completed = ID3D12Fence_GetCompletedValue(q->pDrainFence);
-+        if (completed == UINT64_MAX || completed < v) {
-+            static LONG late;
-+            if (InterlockedIncrement(&late) <= 4)
-+                TR_LOG("12.QueueGate: drain v=%llu not reached after 5 s",
-+                       (unsigned long long)v);
-+            return FALSE;
-+        }
-+        return TRUE;
-+    }
-+#endif
+     }
++    /* A removed device completes every fence with UINT64_MAX, which also
++     * wakes the wait above: that is not the work being done. */
++    const UINT64 reached = ID3D12Fence_GetCompletedValue(q->pDrainFence);
++    return reached != UINT64_MAX && reached >= drainValue;
++}
++#endif /* VGPU_DXVK_INPROC */
+ 
++/* The gate packet: VIOGPU_CMD_GATE{token} on the queue's kernel context. */
++static HRESULT
++t12SubmitGatePacket(PTRITON12_QUEUE q, UINT64 kmdToken)
++{
+     /* GATE packet: VIOGPU_COMMAND_HDR + token, carried by value in the
+      * submission's private data (the KMD's mirror path; GPU VAs are not
+      * CPU-mappable, and the packet needs no DMA content). */
+@@ -326,8 +516,67 @@ triton12QueueGate(PTRITON12_QUEUE q)
+     sub.pPrivateDriverData = &priv;
+     sub.PrivateDriverDataSize = sizeof(priv);
+ 
+-    hr = q->pDev->KTCallbacks.pfnSubmitCommandCb(q->pDev->hRTDevice.handle,
+-                                                 &sub);
++    return q->pDev->KTCallbacks.pfnSubmitCommandCb(q->pDev->hRTDevice.handle, &sub);
++}
 +
-     UINT64 kmdToken = 0;
-     if (!npt_d3d12_ecl_gate_arm(q->pDrainFence, v, &kmdToken)) {
-         static LONG armFail;
-@@ -459,8 +486,21 @@ t12ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT Count,
++BOOL
++triton12QueueGate(PTRITON12_QUEUE q, UINT64 *pDrainValue)
++{
++    if (pDrainValue)
++        *pDrainValue = 0;
++    if (!q->pDrainFence || !q->hKMContext || !q->pDev ||
++        !q->pDev->KTCallbacks.pfnSubmitCommandCb) {
++        static LONG miss;
++        if (miss < 4) { InterlockedIncrement(&miss);
++            TR_LOG("12.QueueGate: UNGATED queue %p (no fence/ctx/cb)", (void *)q); }
++        return FALSE;
++    }
++
++    UINT64 v;
++    HRESULT hr = t12DrainSignal(q, &v);
++    if (FAILED(hr)) {
++        TR_LOG("12.QueueGate: drain Signal FAILED 0x%08lx v=%llu",
++               (unsigned long)hr, (unsigned long long)v);
++        return FALSE;
++    }
++    if (pDrainValue)
++        *pDrainValue = v;
++
++#ifdef VGPU_DXVK_INPROC
++    if (q->Keeper) {
++        const UINT64 token = vgpuGateOpen(q, v);
++        if (token) {
++            hr = t12SubmitGatePacket(q, token);
++            if (SUCCEEDED(hr))
++                return TRUE;
++            /* The keeper still releases the token; no packet waits on it. */
++            static LONG subFail;
++            if (InterlockedIncrement(&subFail) <= 8)
++                TR_LOG("12.QueueGate: gate packet not submitted 0x%08lx; waiting on the CPU",
++                       (unsigned long)hr);
++        }
++    }
++    /* No gate holds this batch's fence signals: wait here until the work
++     * behind the drain value is done, so they never run early. */
++    if (!vgpuQueue12WorkDone(q, v, 5000)) {
++        static LONG late;
++        if (InterlockedIncrement(&late) <= 4)
++            TR_LOG("12.QueueGate: drain v=%llu not reached after 5 s",
++                   (unsigned long long)v);
++        return FALSE;
++    }
++    return TRUE;
++#else
++    UINT64 kmdToken = 0;
++    if (!npt_d3d12_ecl_gate_arm(q->pDrainFence, v, &kmdToken)) {
++        static LONG armFail;
++        if (armFail < 8) { InterlockedIncrement(&armFail);
++            TR_LOG("12.QueueGate: gate arm FAILED v=%llu -- fences will run "
++                   "EARLY for this batch", (unsigned long long)v); }
++        return FALSE;
++    }
++
++    hr = t12SubmitGatePacket(q, kmdToken);
+     if (FAILED(hr)) {
+         static LONG subFail;
+         if (subFail < 8) { InterlockedIncrement(&subFail);
+@@ -340,6 +589,7 @@ triton12QueueGate(PTRITON12_QUEUE q)
+         TR_LOG("12.QueueGate: GATED v=%llu kmdToken=%llu",
+                (unsigned long long)v, (unsigned long long)kmdToken); }
+     return TRUE;
++#endif
+ }
+ 
+ /*
+@@ -459,8 +709,29 @@ t12ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT Count,
          }
      }
      TR_LOG_HOT("12.ExecuteCommandLists: %u list(s)", total);
 -    if (total)
 -        triton12QueueGate(q);
 +    if (total) {
-+        const BOOL done = triton12QueueGate(q);
++        UINT64 batchEnd = 0;
++        const BOOL gated = triton12QueueGate(q, &batchEnd);
 +#ifdef VGPU_DXVK_INPROC
-+        /* The gate waited for the batch on the CPU, so the readbacks of the
-+         * blt presents recorded in it are complete: fill their coherent
-+         * allocations before the runtime submits the kernel presents. */
++        /* Blt presents recorded in the batch read their frame back for the
++         * CPU to copy into coherent allocations, before the runtime submits
++         * the kernel presents.  That copy is the one thing here that needs
++         * the batch done, so it alone waits for it. */
++        BOOL batchDone = FALSE, asked = FALSE;
 +        for (UINT i = 0; i < Count; i++) {
 +            PTRITON12_LIST l = (PTRITON12_LIST)pCommandLists[i].pDrvPrivate;
-+            if (l && l->VgpuBltCount)
-+                vgpuBlt12Finish(l, done);
++            if (!l || !l->VgpuBltCount)
++                continue;
++            if (!asked) {
++                batchDone = gated && batchEnd && vgpuQueue12WorkDone(q, batchEnd, 5000);
++                asked = TRUE;
++            }
++            vgpuBlt12Finish(l, batchDone);
 +        }
 +#else
-+        (void)done;
++        (void)gated;
 +#endif
 +    }
  }
  
  static void APIENTRY
 diff --git a/src/virtio/neptune/triton/tritonResource.c b/src/virtio/neptune/triton/tritonResource.c
-index e47217f..5c52f90 100644
+index e47217f..e4a94ef 100644
 --- a/src/virtio/neptune/triton/tritonResource.c
 +++ b/src/virtio/neptune/triton/tritonResource.c
 @@ -15,6 +15,11 @@
@@ -1443,7 +1914,7 @@ index e47217f..5c52f90 100644
          return;
      }
  
-@@ -520,6 +573,9 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
+@@ -520,20 +573,34 @@ tritonDestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          ID3D11Resource_Release(r->pResource);
          r->pResource = NULL;
      }
@@ -1453,11 +1924,70 @@ index e47217f..5c52f90 100644
      if (r->pPresentCompanion) {
          ID3D11Resource_Release(r->pPresentCompanion);
          r->pPresentCompanion = NULL;
+     }
+ 
+     /* Exporter: the KM allocation owns the virtio blob; deallocating it
+-     * unrefs the host resource once every opener has closed. */
+-    if (r->hKMAllocation && pD && pD->KTCallbacks.pfnDeallocateCb) {
++     * unrefs the host resource once every opener has closed.
++     * vgpu: the allocation was made for the runtime's resource (hResource in
++     * tritonRegisterSharedBlob), so the kernel made a resource object around
++     * it.  Deallocating by allocation handle alone leaves that object behind,
++     * and with it the section and the mapped view that back a shared
++     * allocation, until the device goes: every shared texture and every
++     * flip-model back buffer ever created stays committed.  Name the
++     * resource, which takes its allocation with it.
++     * Consumer: the same holds for an open.  Nothing else closes it: an
++     * opener that never deallocates keeps the exporter's memory committed
++     * for as long as its own device lives, which for the compositor is
++     * every back buffer of every flip-model swap chain it was ever shown. */
++    if ((r->hKMAllocation || r->hOpenedAllocation) && pD && pD->KTCallbacks.pfnDeallocateCb) {
+         D3DDDICB_DEALLOCATE da;
+         memset(&da, 0, sizeof(da));
+-        da.NumAllocations = 1;
+-        da.HandleList     = &r->hKMAllocation;
++        da.hResource = r->hRTResource.handle;
+         pD->KTCallbacks.pfnDeallocateCb(pD->hRTDevice.handle, &da);
+         r->hKMAllocation = 0;
++        r->hOpenedAllocation = 0;
+     }
+ }
+ 
+@@ -631,8 +698,9 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pAr
+     r->SampleDesc.Count   = so->sample_count ? so->sample_count : 1;
+     r->SampleDesc.Quality = 0;
+     r->IsShared           = TRUE;
+-    /* Consumer: the runtime owns the opened KM allocation, so leave
+-     * hKMAllocation 0 and DestroyResource won't try to free it. */
++    /* Consumer: the open is the runtime's, made for hRTResource; it is given
++     * back by naming that resource (hOpenedAllocation, tritonDestroyResource),
++     * so hKMAllocation stays 0. */
+ 
+     /* The KMD attaches opened allocations to this device's virtio
+      * context; make sure it exists first. */
+@@ -698,6 +766,7 @@ tritonOpenResource(D3D10DDI_HDEVICE hDevice, const D3D10DDIARG_OPENRESOURCE *pAr
+         return;
+     }
+     r->pResource = (ID3D11Resource *)imported;
++    r->hOpenedAllocation = pArgs->pOpenAllocationInfo[0].hAllocation;
+     TR_LOG_HOT("shared: consumer opened res_id=%u %ux%u", res_id,
+                r->Width, r->Height);
+ }
 diff --git a/src/virtio/neptune/triton/tritonResource12.c b/src/virtio/neptune/triton/tritonResource12.c
-index 2a23e5b..dd37234 100644
+index 2a23e5b..2cb9da9 100644
 --- a/src/virtio/neptune/triton/tritonResource12.c
 +++ b/src/virtio/neptune/triton/tritonResource12.c
-@@ -99,6 +99,9 @@ t12ResourceDesc(const D3D12DDIARG_CREATERESOURCE_0003 *pR,
+@@ -16,6 +16,9 @@
+ 
+ #include "triton12.h"
+ #include "triton_log.h"
++#ifdef VGPU_DXVK_INPROC
++#include "tritonSharedBridge.h"   /* opening shared textures */
++#endif
+ 
+ /* ---------- DDI -> API translation helpers ---------- */
+ 
+@@ -99,6 +102,9 @@ t12ResourceDesc(const D3D12DDIARG_CREATERESOURCE_0003 *pR,
          f |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
      if (pR->Flags & D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS)
          f |= D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -1467,7 +1997,15 @@ index 2a23e5b..dd37234 100644
      pDesc->Flags = f;
  }
  
-@@ -660,6 +663,10 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
+@@ -648,6 +654,7 @@ t12CreateHeapAndResource(D3D12DDI_HDEVICE hDevice,
+              * heap carries the placeholder itself. */
+             h->hKMAllocation =
+                 triton12AllocResidencyOnly(p, hRTResource.handle);
++            h->hRTResource = hRTResource;
+         }
+     }
+     return hr;
+@@ -660,6 +667,10 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
      PTRITON12_DEVICE p = triton12Device(hDevice);
      PTRITON12_HEAP h = (PTRITON12_HEAP)hHeap.pDrvPrivate;
      PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
@@ -1478,8 +2016,165 @@ index 2a23e5b..dd37234 100644
      if (r && r->pCompanion) {
          ID3D12Resource_Release(r->pCompanion);
          r->pCompanion = NULL;
+@@ -670,8 +681,15 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
+     }
+     /* The KM allocation owns the virtio blob; deallocating it unrefs the
+      * host resource once every opener has closed. */
+-    if (r)
+-        triton12DeallocateKM(p, &r->hKMAllocation);
++    if (r) {
++#ifdef VGPU_DXVK_INPROC
++        /* vgpu: an opened resource gives its open back the same way */
++        if (!r->hKMAllocation)
++            triton12DeallocateKM(p, r->hRTResource.handle, &r->hOpenedAllocation);
++        r->hOpenedAllocation = 0;
++#endif
++        triton12DeallocateKM(p, r->hRTResource.handle, &r->hKMAllocation);
++    }
+     if (h) {
+         /* h->pResource is a borrow of r->pResource (committed) -- the
+          * release above covers it. */
+@@ -680,7 +698,7 @@ t12DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
+             h->pHeap = NULL;
+         }
+         h->pResource = NULL;
+-        triton12DeallocateKM(p, &h->hKMAllocation);
++        triton12DeallocateKM(p, h->hRTResource.handle, &h->hKMAllocation);
+     }
+ }
+ 
+@@ -1064,9 +1082,108 @@ t12OpenHeapAndResource(D3D12DDI_HDEVICE hDevice,
+                        D3D12DDI_HHEAP hHeap, D3D12DDI_HRTRESOURCE hRTResource,
+                        D3D12DDI_HRESOURCE hResource)
+ {
++#ifdef VGPU_DXVK_INPROC
++    /* vgpu: ID3D12Device::OpenSharedHandle on a texture another device
++     * shares.  As in tritonOpenResource, the runtime hands back the
++     * exporter's per-allocation private data, whose shared-texture options
++     * describe the texture and carry the share handle of its memory; the
++     * in-process vkd3d-proton device imports that memory. */
++    PTRITON12_DEVICE p = triton12Device(hDevice);
++    PTRITON12_HEAP h = (PTRITON12_HEAP)hHeap.pDrvPrivate;
++    PTRITON12_RESOURCE r = (PTRITON12_RESOURCE)hResource.pDrvPrivate;
++    if (!p || !p->pDev || !r || !pOpen)
++        return E_INVALIDARG;
++    if (h)
++        memset(h, 0, sizeof(*h));
++    memset(r, 0, sizeof(*r));
++    r->hRTResource = hRTResource;
++
++    if (pOpen->NumAllocations < 1 || !pOpen->pOpenAllocationInfo) {
++        TR_LOG("12.OpenHeapAndResource: no allocation info");
++        return E_NOTIMPL;
++    }
++    const VIOGPU_CREATE_ALLOCATION_EXCHANGE *ax =
++        (const VIOGPU_CREATE_ALLOCATION_EXCHANGE *)
++            pOpen->pOpenAllocationInfo[0].pPrivateDriverData;
++    if (!ax ||
++        pOpen->pOpenAllocationInfo[0].PrivateDriverDataSize < sizeof(*ax) ||
++        ax->Type != VIOGPU_RESOURCE_TYPE_SHARED) {
++        TR_LOG("12.OpenHeapAndResource: not a shared texture (type=%d, %u "
++               "allocations)", ax ? (int)ax->Type : -1,
++               (unsigned)pOpen->NumAllocations);
++        return E_NOTIMPL;
++    }
++    const VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS *so = &ax->OptionsShared;
++
++    /* The DDI description the rest of the layer reads (subresource and
++     * footprint math), rebuilt from the exporter's. */
++    r->Desc.ResourceType     = D3D12DDI_RT_TEXTURE2D;
++    r->Desc.Width            = so->width;
++    r->Desc.Height           = so->height;
++    r->Desc.DepthOrArraySize = (UINT16)(so->array_size ? so->array_size : 1);
++    r->Desc.MipLevels        = (UINT16)(so->mip_levels ? so->mip_levels : 1);
++    r->Desc.Format           = (DXGI_FORMAT)so->format;
++    r->Desc.SampleDesc.Count = so->sample_count ? so->sample_count : 1;
++    r->Desc.Layout           = D3D12DDI_TL_UNDEFINED;
++    r->Desc.Flags            = D3D12DDI_RESOURCE_FLAG_0003_NONE;
++    if (so->bind_flags & D3D11_BIND_RENDER_TARGET)
++        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET;
++    if (so->bind_flags & D3D11_BIND_DEPTH_STENCIL)
++        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL;
++    else
++        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_SIMULTANEOUS_ACCESS;
++    if (so->bind_flags & D3D11_BIND_SHADER_RESOURCE)
++        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0003_SHADER_RESOURCE;
++    if (so->bind_flags & D3D11_BIND_UNORDERED_ACCESS)
++        r->Desc.Flags |= D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
++    r->Desc.InitialResourceState = pOpen->InitialResourceState;
++
++    struct triton_shared_texture_desc desc;
++    memset(&desc, 0, sizeof(desc));
++    desc.blob_id          = so->blob_id;
++    desc.create_ctx_id    = so->create_ctx_id;
++    desc.plane_count      = so->plane_count;
++    desc.texture_layout   = so->texture_layout;
++    desc.modifier         = so->modifier;
++    desc.allocation_size  = so->allocation_size;
++    for (UINT i = 0; i < so->plane_count && i < TRITON_SHARED_MAX_PLANES; i++) {
++        desc.planes[i].offset = so->planes[i].offset;
++        desc.planes[i].pitch  = so->planes[i].pitch;
++    }
++    desc.width            = so->width;
++    desc.height           = so->height;
++    desc.mip_levels       = so->mip_levels;
++    desc.array_size       = so->array_size;
++    desc.format           = so->format;
++    desc.sample_count     = so->sample_count;
++    desc.usage            = so->usage;
++    desc.bind_flags       = so->bind_flags;
++    desc.cpu_access_flags = so->cpu_access_flags;
++    desc.misc_flags       = so->misc_flags;
++
++    /* An import adopts the exporter's host resource; blob_id is its res_id. */
++    const uint32_t res_id = (uint32_t)so->blob_id;
++    r->pResource = (ID3D12Resource *)tritonSharedBridgeOpenRes12(
++        p->pDev, res_id, &desc, (uint32_t)pOpen->InitialResourceState);
++    if (!r->pResource) {
++        TR_LOG("12.OpenHeapAndResource: open res_id=%u %ux%u fmt=%u failed",
++               res_id, (unsigned)so->width, (unsigned)so->height,
++               (unsigned)so->format);
++        return E_FAIL;
++    }
++    r->hOpenedAllocation = pOpen->pOpenAllocationInfo[0].hAllocation;
++    if (h)
++        h->pResource = r->pResource; /* borrowed, as for a committed create */
++    TR_LOG_HOT("12.OpenHeapAndResource: res_id=%u %ux%u fmt=%u state=0x%x "
++               "alloc=0x%x", res_id, (unsigned)so->width, (unsigned)so->height,
++               (unsigned)so->format, (unsigned)pOpen->InitialResourceState,
++               r->hOpenedAllocation);
++    return S_OK;
++#else
+     (void)hDevice; (void)pOpen; (void)hHeap; (void)hRTResource; (void)hResource;
+     TR_LOG("12.OpenHeapAndResource -- NOTIMPL");
+     return E_NOTIMPL;
++#endif
+ }
+ 
+ /* ---------- fences ---------- */
+diff --git a/src/virtio/neptune/triton/tritonSharedBridge.h b/src/virtio/neptune/triton/tritonSharedBridge.h
+index 3332973..4657d3e 100644
+--- a/src/virtio/neptune/triton/tritonSharedBridge.h
++++ b/src/virtio/neptune/triton/tritonSharedBridge.h
+@@ -104,6 +104,16 @@ void tritonSharedBridgeReleaseImportRes(void *pDeviceWrapper, uint32_t alloc,
+ void *tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
+                                 const struct triton_shared_texture_desc *desc);
+ 
++#ifdef VGPU_DXVK_INPROC
++/* vgpu consumer, D3D12: open the texture \p desc describes (shared by a
++ * D3D11 or D3D12 device, in any process) on the device behind
++ * \p pDeviceWrapper (an ID3D12Device*) in the D3D12 resource state
++ * \p initial_state, and return its ID3D12Resource* (NULL on failure). */
++void *tritonSharedBridgeOpenRes12(void *pDeviceWrapper, uint32_t res_id,
++                                  const struct triton_shared_texture_desc *desc,
++                                  uint32_t initial_state);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/src/virtio/virtio-gpu/wddm_hw.h b/src/virtio/virtio-gpu/wddm_hw.h
-index e2da5c4..e24b26f 100644
+index e2da5c4..deb251f 100644
 --- a/src/virtio/virtio-gpu/wddm_hw.h
 +++ b/src/virtio/virtio-gpu/wddm_hw.h
 @@ -45,12 +45,12 @@ typedef ULONGLONG VIOGPU_UM_PTR;    // user-mode VA, zero-extended
@@ -1519,10 +2214,42 @@ index e2da5c4..e24b26f 100644
  
  #define VIOGPU_CTX_INIT              0x200
  
-@@ -154,6 +160,23 @@ typedef struct _VIOGPU_ADAPTERINFO
+@@ -154,6 +160,55 @@ typedef struct _VIOGPU_ADAPTERINFO
  // wait for that frame.  No payload.
  #define VIOGPU_PRESENT_GATE_HINT     0x402
  
++// vgpu: gates released by user mode.
++//
++// A UMD whose D3D12 device runs in its own process has no host side that
++// could fire a gate token, but it knows when a queue's work is done: its
++// drain fence says so.  VIOGPU_GATE_OPEN mints a token nothing on the host
++// fires; a VIOGPU_CMD_GATE{Token} packet holds its completion, and with it
++// the runtime's fence signals queued behind it, until the UMD releases the
++// token with VIOGPU_GATE_RELEASE.  ExecuteCommandLists then returns at once,
++// as on a native driver, and the fences stay GPU-true.
++//
++// Such a queue's kernel context must live on VIOGPU_NODE_GATE.  dxgkrnl
++// accepts a node's completions only in order, so a held gate on the node the
++// work travels on would hold back the completions of that work, which is
++// what the gate waits for.
++//
++// Tokens are minted in increasing order and belong to the device that
++// opened them: destroying the device releases them.  Queue is an opaque key
++// of the opener that tells the gates of its queues apart.  A KMD without
++// these escapes has one node and fails them; a UMD asks with a
++// VIOGPU_GATE_RELEASE that names no gate (Queue 0, VIOGPU_GATE_WORK_RUNNING).
++#define VIOGPU_GATE_OPEN             0x403
++// Releases every gate of Queue whose token is at or below UpToToken
++// (VIOGPU_GATE_WORK_DONE, VIOGPU_GATE_DEVICE_REMOVED), or tells the KMD that
++// the work behind them is still running (VIOGPU_GATE_WORK_RUNNING).  A held
++// gate that hears nothing for the KMD's parked-gate deadline completes early:
++// a dead releaser must not hold a packet into dxgkrnl's timeout.
++#define VIOGPU_GATE_RELEASE          0x404
++
++#define VIOGPU_NODE_WORK 0 // everything but the gates of user-released queues
++#define VIOGPU_NODE_GATE 1 // VIOGPU_CMD_GATE packets (and presents) of D3D12 queue contexts
++#define VIOGPU_NODE_COUNT 2
++
 +// vgpu: VIOGPU_FB_PRESENT copies a finished frame (B8G8R8A8/X8, CPU memory of
 +// the calling process) into the KMD's 2D framebuffer resource and scans that
 +// out with a classic SET_SCANOUT.  Used while dma-buf (blob) scanout of the
@@ -1543,10 +2270,31 @@ index e2da5c4..e24b26f 100644
  #pragma pack(1)
  typedef struct _VIOGPU_DISP_MODE
  {
-@@ -311,6 +334,35 @@ typedef struct _VIOGPU_GATE_ARM_REQ
+@@ -311,6 +366,56 @@ typedef struct _VIOGPU_GATE_ARM_REQ
  #pragma pack()
  
  #pragma pack(1)
++typedef struct _VIOGPU_GATE_OPEN_REQ
++{
++    ULONGLONG Queue;  // the opener's key for the queue this gate belongs to
++    ULONGLONG Token;  // out: gate token for the matching VIOGPU_CMD_GATE
++} VIOGPU_GATE_OPEN_REQ;
++#pragma pack()
++
++#define VIOGPU_GATE_WORK_DONE      0
++#define VIOGPU_GATE_WORK_RUNNING   1
++#define VIOGPU_GATE_DEVICE_REMOVED 2
++
++#pragma pack(1)
++typedef struct _VIOGPU_GATE_RELEASE_REQ
++{
++    ULONGLONG Queue;
++    ULONGLONG UpToToken;
++    ULONG Outcome;    // VIOGPU_GATE_WORK_DONE / _RUNNING / VIOGPU_GATE_DEVICE_REMOVED
++} VIOGPU_GATE_RELEASE_REQ;
++#pragma pack()
++
++#pragma pack(1)
 +#pragma pack(1)
 +typedef struct _VIOGPU_FB_PRESENT_REQ
 +{
@@ -1579,10 +2327,12 @@ index e2da5c4..e24b26f 100644
  typedef struct _VIOGPU_ESCAPE
  {
      USHORT Type;
-@@ -334,6 +386,10 @@ typedef struct _VIOGPU_ESCAPE
+@@ -334,6 +439,12 @@ typedef struct _VIOGPU_ESCAPE
          VIOGPU_PRESENT_FENCE_REQ PresentFence;
  
          VIOGPU_GATE_ARM_REQ GateArm;
++        VIOGPU_GATE_OPEN_REQ GateOpen;
++        VIOGPU_GATE_RELEASE_REQ GateRelease;
 +
 +        VIOGPU_FB_PRESENT_REQ FbPresent;
 +
@@ -1590,7 +2340,7 @@ index e2da5c4..e24b26f 100644
      } DUMMYUNIONNAME;
  } VIOGPU_ESCAPE, *PVIOGPU_ESCAPE;
  #pragma pack()
-@@ -369,6 +425,11 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
+@@ -369,6 +480,11 @@ typedef struct _VIOGPU_RESOURCE_3D_OPTIONS
  // inside the D3D12 runtime, which rejects an object owning no allocation with
  // E_INVALIDARG without ever consulting the driver.
  #define VIOGPU_BLOB_FLAG_RESIDENCY_ONLY   0x0010
@@ -1602,7 +2352,7 @@ index e2da5c4..e24b26f 100644
  #pragma pack(1)
  typedef struct _VIOGPU_RESOURCE_BLOB_OPTIONS
  {
-@@ -443,6 +504,14 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
+@@ -443,6 +559,14 @@ typedef struct _VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS
  } VIOGPU_RESOURCE_SHARED_TEXTURE_OPTIONS;
  #pragma pack()
  
@@ -1617,7 +2367,7 @@ index e2da5c4..e24b26f 100644
  #define VIOGPU_RESOURCE_TYPE_3D     0
  #define VIOGPU_RESOURCE_TYPE_BLOB   1
  #define VIOGPU_RESOURCE_TYPE_IMPORT 2
-@@ -482,7 +551,7 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
+@@ -482,7 +606,7 @@ typedef struct _VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX
  // blob_id) is unique among live shared textures -- the pending blob is
  // staged per transport context under a per-context-monotonic blob_id.
  // Bit 62 namespaces these away from KMD-minted EX cookies (bit 63).
@@ -1626,7 +2376,7 @@ index e2da5c4..e24b26f 100644
  {
      return (1ULL << 62) | ((ULONGLONG)create_ctx_id << 44) | (blob_id & ((1ULL << 44) - 1));
  }
-@@ -520,11 +589,26 @@ struct _VIOGPU_BLIT_PRESENT
+@@ -520,11 +644,26 @@ struct _VIOGPU_BLIT_PRESENT
  #define VIOGPU_CMD_GATE               0x9 // Hold DMA completion until the VIOGPU_ARM_GATE
                                            // token (ULONGLONG body) fires -- KMD-internal,
                                            // never reaches virtio

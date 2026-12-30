@@ -214,6 +214,9 @@ class VioGpuAllocation final : public HandleBase<"VIOGALLO"_M, VioGpuAllocation>
     // Import allocation: m_Id is adopted (owned by another allocation), so
     // the destructor must not DestroyResource it. See the import ctor.
     BOOL m_IsImport;
+    // The adoption is recorded with the adapter (HostResourceAdopt): the host
+    // resource outlives its owner until this allocation is destroyed too.
+    BOOLEAN m_AdoptionRecorded;
     // Flippable primary: the allocation is a VidPnSource scanout target and
     // VioGpuDevice::Present updates VioGpuVidPN's m_sourceRes when it sees
     // this allocation as the blt-present source.

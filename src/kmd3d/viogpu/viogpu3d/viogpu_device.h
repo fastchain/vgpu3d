@@ -63,11 +63,36 @@ class VioGpuDevice final : public HandleBase<"VIOGDEVI"_M, VioGpuDevice>
 
     CtrlQueue *GetCtrlQueue();
 
+    // A host resource stays attached to this device's context for as long as
+    // any of the device's allocations names it.  Several allocations name one
+    // resource when a share is opened more than once (a consumer reopening
+    // the same shared texture every frame), so the context is told only of
+    // the first attachment and of the last detachment.
+    void HostResourceAttach(UINT resId);
+    void HostResourceDetach(UINT resId);
+
     VioGpuContext m_Context;
     VioGpuContext m_Virgl;
 
   protected:
     VioGpuAdapter *m_pAdapter;
+
+  private:
+    struct HOST_ATTACHMENT
+    {
+        LIST_ENTRY entry;
+        UINT resId;
+        ULONG allocations;
+    };
+    HOST_ATTACHMENT *HostAttachmentFind(UINT resId);
+    FAST_MUTEX m_HostAttachmentLock;
+    LIST_ENTRY m_HostAttachments;
+
+  public:
+    // Gates this device opened and the KMD still lists (VioGpuAdapter::GateOpen).
+    volatile LONG m_OpenGates = 0;
+
+  private:
 };
 
 class VioGpuDeviceAllocation final : public HandleBase<"VIOGDEAL"_M, VioGpuDeviceAllocation>

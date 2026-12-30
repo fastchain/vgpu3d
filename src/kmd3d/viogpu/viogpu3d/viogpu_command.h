@@ -89,7 +89,7 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     static void QueueRunningCb(void *cmd, void *, void *);
 
     // Fire the DXGK DMA_COMPLETED interrupt for this command's fence and
-    // advance m_LastCompletedFenceId. Once-guarded (m_notified) so it runs
+    // advance the node's completed watermark. Once-guarded (m_notified) so it runs
     // exactly once whether reached from the response DPC (the reliable path:
     // fired inside DpcRoutine, committed by the same pass's DxgkCbNotifyDpc)
     // or the worker-thread Run() epilogue (fallback for commands that finish
@@ -147,6 +147,11 @@ class VioGpuCommand final : public HandleBase<"VIOGCOMM"_M, VioGpuCommand>
     UINT FenceId() const
     {
         return m_FenceId;
+    }
+    // The commander's index for the node this packet was submitted on.
+    UINT Node() const
+    {
+        return m_NodeOrdinal < VIOGPU_NODE_COUNT ? m_NodeOrdinal : VIOGPU_NODE_WORK;
     }
 
   private:
@@ -211,7 +216,7 @@ class VioGpuCommander
     NTSTATUS Start();
     void Stop();
 
-    void CommandFinished();
+    void CommandFinished(UINT node);
 
     NTSTATUS Patch(const DXGKARG_PATCH *pPatch);
     NTSTATUS SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitCommand);
@@ -227,14 +232,15 @@ class VioGpuCommander
     VioGpuCommand *DequeueSubmitted();
     void QueueSubmitted(VioGpuCommand *cmd);
 
-    // Preempt request: stop starting queued packets and report the highest
-    // fence id ever dequeued for execution (the preempt target).  Taken
-    // under the queue lock so a dequeue cannot slip between the two.
-    void PreemptHold(UINT *lastDequeued);
+    // Preempt request for a node: stop starting its queued packets and report
+    // the highest of its fence ids ever dequeued for execution (the preempt
+    // target).  Taken under the queue lock so a dequeue cannot slip between
+    // the two.
+    void PreemptHold(UINT node, UINT *lastDequeued);
     // Preempt ack: resume, discarding every queued packet with an id at or
     // below dropThrough (dxgkrnl re-owns and resubmits those); 0 resumes
     // without discarding.  Callable at DISPATCH (the completion DPC).
-    void PreemptRelease(UINT dropThrough);
+    void PreemptRelease(UINT node, UINT dropThrough);
 
     // Build -> submit hand-off.  A build-phase DDI registers its command and
     // writes the returned cookie into the packet's private data; the submit
@@ -267,16 +273,24 @@ class VioGpuCommander
 
     KSPIN_LOCK m_Lock;
 
-    UINT m_running;
+    // Each node runs its packets one at a time, in submission order, like the
+    // engine dxgkrnl takes it for.  A packet the gate node holds therefore
+    // keeps back that node's later packets (the presents and gates queued
+    // behind it) and nothing of the work node.
+    struct NODE_QUEUE
+    {
+        UINT Running; // worker thread only
+        // Under m_Lock.
+        BOOLEAN PreemptHold;
+        UINT LastDequeuedFenceId;
+        BOOLEAN DropActive;
+        UINT DropThroughFenceId;
+    };
+    NODE_QUEUE m_Node[VIOGPU_NODE_COUNT];
 
     KSPIN_LOCK m_StampLock;
     LIST_ENTRY m_StampList;
     volatile LONG64 m_StampCounter;
     ULONGLONG m_StampSecret;
 
-    // Under m_Lock.
-    BOOLEAN m_PreemptHold;
-    UINT m_LastDequeuedFenceId;
-    BOOLEAN m_DropActive;
-    UINT m_DropThroughFenceId;
 };

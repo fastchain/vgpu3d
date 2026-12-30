@@ -304,7 +304,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         return m_PciResources.IsMSIEnabled();
     }
 
-    VioGpuAllocation *AllocationFromHandle(D3DKMT_HANDLE handle);
+    VioGpuAllocation *AllocationFromHandle(VioGpuDevice *openedOn, D3DKMT_HANDLE handle);
     VioGpuResource *ResourceFromHandle(D3DKMT_HANDLE handle);
 
     // ---- allocation resolution under GpuMmu ------------------------------
@@ -321,13 +321,17 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     VioGpuAllocation *PendingCreatePop(VOID);
     VOID PendingCreateRemove(VioGpuAllocation *allocation);
 
-    // D3DKMT handle -> allocation bindings learned at DxgkDdiOpenAllocation,
-    // the only place both are visible together.  The UMD's RES_INFO/RES_RELEASE
-    // escapes resolve through this, as does AllocationByResIdRef.
-    VOID KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation);
-    VOID KmtMapRemove(D3DKMT_HANDLE handle, VioGpuAllocation *allocation);
+    // (device, D3DKMT handle) -> allocation bindings learned at
+    // DxgkDdiOpenAllocation, the only place all three are visible together.
+    // The UMD's RES_INFO/RES_RELEASE escapes resolve through this, as does
+    // AllocationByResIdRef.  A D3DKMT handle value means something only in the
+    // process that owns it: two processes hold different allocations under
+    // the same value all the time, so the device that opened the allocation
+    // is part of the key.
+    VOID KmtMapInsert(VioGpuDevice *openedOn, D3DKMT_HANDLE handle, VioGpuAllocation *allocation);
+    VOID KmtMapRemove(VioGpuDevice *openedOn, D3DKMT_HANDLE handle, VioGpuAllocation *allocation);
     VOID KmtMapRemoveByAllocation(VioGpuAllocation *allocation);
-    VioGpuAllocation *KmtMapLookup(D3DKMT_HANDLE handle);
+    VioGpuAllocation *KmtMapLookup(VioGpuDevice *openedOn, D3DKMT_HANDLE handle);
 
     // Lookup cookie -> allocation, taken from the allocation private data
     // dxgkrnl replays at every open.  This is the only binding that survives a
@@ -339,10 +343,27 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
 
     // Returns a referenced allocation (caller Releases) or NULL.
     VioGpuAllocation *AllocationByResIdRef(UINT resId);
+    // Adopted host resources.  An allocation that adopts another allocation's
+    // res_id (VIOGPU_RESOURCE_TYPE_IMPORT, or SHARED with
+    // VIOGPU_SHARED_IMPORT_CTX) can outlive its owner: an NT handle keeps a
+    // shared texture's allocation alive after the creating device destroyed
+    // the texture, and with it the owning Venus allocation.  The host
+    // resource has to live as long as its adopters, so an owner that leaves
+    // adopters behind hands its RESOURCE_UNREF to the last of them.
+    //   HostResourceAdopt       an adopter was created; FALSE = not recorded
+    //   HostResourceOrphan      the owner is being destroyed; TRUE = adopters
+    //                           remain, the last one destroys the resource
+    //   HostResourceRelinquish  a recorded adopter is being destroyed; TRUE =
+    //                           it was the last adopter of an orphan and has
+    //                           to destroy the resource
+    BOOLEAN HostResourceAdopt(UINT resId);
+    BOOLEAN HostResourceOrphan(UINT resId);
+    BOOLEAN HostResourceRelinquish(UINT resId);
+
     // Resolves an escape's lookup cookie, then its D3DKMT handle, to a
     // referenced allocation (caller Releases) or NULL.  Escape payloads are
     // unvalidated and can race another process destroying the allocation.
-    VioGpuAllocation *EscapeAllocationRef(ULONGLONG cookie, D3DKMT_HANDLE handle);
+    VioGpuAllocation *EscapeAllocationRef(ULONGLONG cookie, VioGpuDevice *openedOn, D3DKMT_HANDLE handle);
 
     // KMD-owned shmem window suballocation, page granularity.  VidMm never
     // commits host-backed blobs into the shmem segment under GpuMmu, so the
@@ -356,12 +377,23 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     {
         LIST_ENTRY entry;
         ULONGLONG key;
+        VioGpuDevice *openedOn; // KMT map only; NULL in the cookie map
         VioGpuAllocation *allocation;
     };
     KSPIN_LOCK m_PendingCreateLock;
     LIST_ENTRY m_PendingCreateList;
     LIST_ENTRY m_KmtMapList;
     LIST_ENTRY m_CookieMapList;
+
+    // One node per adopted res_id, under m_PendingCreateLock.
+    struct ADOPTED_RESOURCE
+    {
+        LIST_ENTRY entry;
+        UINT resId;
+        ULONG adopters;
+        BOOLEAN orphaned;
+    };
+    LIST_ENTRY m_AdoptedResourceList;
 
     // Shmem suballocator, lazy-initialized on first ShmemAlloc.
     RTL_BITMAP m_ShmemBitmap;
@@ -377,33 +409,66 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         return m_PciResources.GetPciBar(0)->GetPA();
     }
 
-    volatile LONG m_LastCompletedFenceId;
-    volatile LONG m_LastSubmittedFenceId;
+    // ---- scheduling nodes ---------------------------------------------------
+    //
+    // dxgkrnl numbers a node's submissions densely, accepts their completions
+    // only in order and preempts a node as a whole, so everything that tracks
+    // submission fences is kept per node.  VIOGPU_NODE_WORK carries the work;
+    // VIOGPU_NODE_GATE carries the gates of D3D12 queues whose UMD releases
+    // them (VIOGPU_GATE_OPEN), so a held gate holds back nothing but the
+    // packets queued behind it on its own node.
+    //
+    // PreemptSkipThrough: fences dxgkrnl re-owned at a preempt ack or an
+    // engine reset.  It resubmits (or aborts) those packets under NEWER ids,
+    // so a stray completion carrying an original id must NOT raise
+    // DMA_COMPLETED -- reporting an id past the acknowledged watermark is an
+    // invalid fence report and bugchecks 0x119 arg1=1.
+    //
+    // Preempt* (interrupt-lock domain): the pending preempt request.  The
+    // engine cannot preempt a packet the commander has already started -- its
+    // body has been handed to the host and will execute -- so a preempt is
+    // acked only once the completion watermark reaches PreemptTarget, the
+    // last id dequeued for execution when the request arrived.  Packets
+    // behind it never start (the commander holds the node) and are the ones
+    // dxgkrnl resubmits.  Acking earlier declares executed packets preempted,
+    // and dxgkrnl then submits their bodies a second time (a CREATE_RING
+    // twice for one blob kills the host context; a MAP/UNMAP twice, a present
+    // twice, ...).  The one started packet that can be handed back is a held
+    // gate: it has done nothing yet (GatePreemptHandBack).
+    //
+    // Win/WinBase: the completion-contiguity window.  DMA_COMPLETED is a
+    // watermark that acknowledges everything <= N, but gates make a node's
+    // completion sequence SPARSE: a parked gate packet withholds its report
+    // while later submissions keep completing.  Raising any later id would
+    // implicitly complete the gate early, releasing parked monitored-fence
+    // writes ahead of the work they cover.  So completions are recorded
+    // per-id and the watermark raised only to the highest
+    // CONTIGUOUSLY-completed one.  Byte i of Win means (WinBase + 1 + i) is
+    // completed but unraised.  Interrupt-lock domain.
+    static const UINT VIOGPU_FENCE_WINDOW = 256;
+    struct NODE_FENCES
+    {
+        UINT Ordinal;
+        volatile LONG LastCompleted;
+        volatile LONG LastSubmitted;
+        volatile LONG PreemptSkipThrough;
+        BOOLEAN PreemptPending;
+        UINT PreemptFenceId;
+        UINT PreemptEngine;
+        UINT PreemptTarget;
+        UINT WinBase; // == (UINT)LastCompleted, or skip-through after preempt
+        UCHAR Win[VIOGPU_FENCE_WINDOW];
+        LIST_ENTRY MFenceDeferList; // MFENCE_DEFER; interrupt-lock domain
+    };
+    NODE_FENCES m_Node[VIOGPU_NODE_COUNT];
+    // dxgkrnl only names nodes the driver reported; anything else reads as
+    // the work node rather than as memory past the array.
+    NODE_FENCES *Node(UINT node)
+    {
+        return &m_Node[node < VIOGPU_NODE_COUNT ? node : VIOGPU_NODE_WORK];
+    }
 
-    // Fences dxgkrnl re-owned at a preempt ack or an engine reset: it
-    // resubmits (or aborts) those packets under NEWER ids, so a stray
-    // completion carrying an original id must NOT raise DMA_COMPLETED --
-    // reporting an id past the acknowledged watermark is an invalid fence
-    // report and bugchecks 0x119 arg1=1.
-    volatile LONG m_PreemptSkipThroughFenceId;
-
-    // Pending preempt request (interrupt-lock domain).  The engine cannot
-    // preempt a packet the commander has already started -- its body has
-    // been handed to the host and will execute -- so a preempt is acked only
-    // once the completion watermark reaches PreemptTargetFenceId, the last
-    // id dequeued for execution when the request arrived.  Packets behind
-    // it never start (the commander is held) and are the ones dxgkrnl
-    // resubmits.  Acking earlier declares executed packets preempted, and
-    // dxgkrnl then submits their bodies a second time (a CREATE_RING twice
-    // for one blob kills the host context; a MAP/UNMAP twice, a present
-    // twice, ...).
-    BOOLEAN m_PreemptPending;
-    UINT m_PreemptFenceId;
-    UINT m_PreemptNode;
-    UINT m_PreemptEngine;
-    UINT m_PreemptTargetFenceId;
-
-    // {advance m_LastCompletedFenceId + raise DMA_COMPLETED} and {read
+    // {advance a node's LastCompleted + raise DMA_COMPLETED} and {read
     // watermark + set skip-window + raise DMA_PREEMPTED} must be mutually
     // atomic: a preempt ack must never report an id whose completion interrupt
     // is still unraised (0x119 arg1=1 duplicate), and completions in the acked
@@ -420,7 +485,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // cannot report failure -- an error return from them is a defined 0x119
     // bugcheck -- and cannot silently swallow the packet either, because
     // dxgkrnl would then wait forever on an id nothing completes and
-    // ResetFenceStateFromTimeout only syncs up to m_LastSubmittedFenceId.
+    // ResetFenceState only syncs up to the node's LastSubmitted.
     // The contiguity window holds the id back until its predecessors land, so
     // this cannot regress the watermark.
     void CompleteFenceWithoutWork(UINT fenceId, UINT node, UINT engine);
@@ -429,10 +494,10 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     // state where the scheduler can resume: everything it submitted has to
     // read as completed (it re-owns those packets and resubmits under fresh
     // ids), or DxgkDdiQueryCurrentFence keeps reporting a watermark below
-    // m_LastSubmittedFenceId forever and the node never restarts.  Runs the
+    // the node's LastSubmitted forever and the node never restarts.  Runs the
     // sync-up under the interrupt lock for the same atomicity reason as the
     // preempt ack above.  Returns the fence id everything was synced to.
-    UINT ResetFenceStateFromTimeout(void);
+    UINT ResetFenceState(UINT node);
 
     // ---- present-fence tokens (render -> flip ordering) ------------------
     //
@@ -730,6 +795,7 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         void (*Cb)(void *, void *, void *); // VioGpuCommand::QueueRunningCb
         void *Ctx;
         UINT FenceId; // parked packet's submission fence (gate-hold key)
+        UINT Node;    // ... on this node
     };
     struct GATE_TOKEN_CTX
     {
@@ -742,10 +808,36 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         ULONGLONG ParkTime;   // KeQueryInterruptTime at first consumer park; 0 = none
         ULONGLONG FiredAt;    // KeQueryInterruptTime of a fire nobody had consumed yet
         LIST_ENTRY Consumers; // GATE_CONSUMER
+        // A gate user mode releases (VIOGPU_GATE_OPEN): the device that
+        // opened it and its key for the queue.  NULL for a host-fired gate.
+        class VioGpuDevice *pOpener;
+        ULONGLONG Queue;
     };
     NTSTATUS GateArm(class VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG *outToken);
-    void GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId);
+    void GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId, UINT node);
     static void GateFenceCb(void *ctx, void *, void *);
+
+    // ---- gates released by user mode (VIOGPU_GATE_OPEN / _RELEASE) --------
+    //
+    // The opener's UMD watches the queue's drain fence and releases the gate
+    // when the work is done; nothing on the host fires it.  A device may
+    // hold VIOGPU_OPEN_GATES_MAX open gates, so a UMD that opens gates and
+    // never submits or releases them cannot grow the list without bound.
+    static const LONG VIOGPU_OPEN_GATES_MAX = 4096;
+    NTSTATUS GateOpen(class VioGpuDevice *pOpener, ULONGLONG queue, ULONGLONG *outToken);
+    NTSTATUS GateRelease(class VioGpuDevice *pOpener, ULONGLONG queue, ULONGLONG upToToken, ULONG outcome);
+    // The opener is going away: nothing will release its gates any more.
+    void GateReleaseOpenedBy(class VioGpuDevice *pOpener);
+    // A preempt of the gate node is waiting for a held gate.  A held gate
+    // has done nothing yet, so it is handed back to dxgkrnl like a packet
+    // that never started, and the preempt is acked at once: the node can
+    // then serve other queues however long this queue's work takes.
+    void GatePreemptHandBack(void);
+    // Fire `g` (m_GateLock held): its consumers move to `consumers` and, when
+    // its packet has been seen, the token to `spent`, both for the caller to
+    // complete and free outside the lock.
+    void GateFireLocked(GATE_TOKEN_CTX *g, LIST_ENTRY *consumers, LIST_ENTRY *spent);
+    void GateForget(GATE_TOKEN_CTX *g); // m_GateLock held: unlink, give the opener its slot back
 
     // Parked-gate deadline.  A gate token fires only if its host render
     // worker survives to retire the event-ring fence; a dead worker means
@@ -785,9 +877,9 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
         ULONGLONG Phys;       // pin bookkeeping (MFenceMapUnpin)
         UINT64 Value;
     };
-    void MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value);
+    // fenceId is the signal packet's own id on `node`.
+    void MFenceDeferOrWrite(UINT fenceId, UINT node, volatile UINT64 *kva, ULONGLONG phys, UINT64 value);
     void MFenceWrite(ULONGLONG phys, UINT64 value);
-    LIST_ENTRY m_MFenceDeferList; // interrupt-lock domain (sync routines only)
 
     // Private-data area of the paging buffer currently carrying a deferred
     // monitored-fence command, NULL when none is outstanding.  VidMm batches
@@ -823,18 +915,6 @@ class VioGpuAdapter final : public HandleBase<"VIOGADAP"_M, VioGpuAdapter>, IVio
     volatile UINT64 *MFenceMapPin(ULONGLONG phys);
     void MFenceMapUnpin(ULONGLONG phys); // <= DISPATCH
 
-    // Completion-contiguity window.  DMA_COMPLETED is a watermark that
-    // acknowledges everything <= N, but gates make the node's completion
-    // sequence SPARSE: a parked gate packet withholds its report while later
-    // submissions keep completing.  Raising any later id would implicitly
-    // complete the gate early, releasing parked monitored-fence writes ahead
-    // of the work they cover.  So completions are recorded per-id and the
-    // watermark raised only to the highest CONTIGUOUSLY-completed one.  Byte i
-    // of m_Win means (m_WinBase + 1 + i) is completed but unraised.  Lives in
-    // the interrupt-lock domain (SynchronizeExecution routines only).
-    static const UINT VIOGPU_FENCE_WINDOW = 256;
-    UINT m_WinBase = 0; // == (UINT)m_LastCompletedFenceId, or skip-through after preempt
-    UCHAR m_Win[VIOGPU_FENCE_WINDOW] = {};
 
     LIST_ENTRY m_GateList;
     KSPIN_LOCK m_GateLock;

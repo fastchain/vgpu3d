@@ -1,15 +1,16 @@
 diff --git a/libs/d3d12core/d3d12core.def b/libs/d3d12core/d3d12core.def
-index abd56d6..4ee42d5 100644
+index abd56d6..eaf2aff 100644
 --- a/libs/d3d12core/d3d12core.def
 +++ b/libs/d3d12core/d3d12core.def
-@@ -2,4 +2,5 @@ LIBRARY d3d12core.dll
+@@ -2,4 +2,6 @@ LIBRARY d3d12core.dll
  
  EXPORTS
      D3D12GetInterface
 +    vkd3d_vgpu_resource_kmt
++    vkd3d_vgpu_open_shared_texture
      D3D12SDKVersion DATA PRIVATE
 diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
-index 25754b7..cdca336 100644
+index 25754b7..94ff52b 100644
 --- a/libs/vkd3d/resource.c
 +++ b/libs/vkd3d/resource.c
 @@ -761,7 +761,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
@@ -56,7 +57,7 @@ index 25754b7..cdca336 100644
  
          bind_info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
          bind_info.pNext = NULL;
-@@ -11451,3 +11466,14 @@ void vkd3d_global_descriptor_buffer_cleanup(struct vkd3d_global_descriptor_buffe
+@@ -11451,3 +11466,55 @@ void vkd3d_global_descriptor_buffer_cleanup(struct vkd3d_global_descriptor_buffe
      vkd3d_free_device_memory(device, &global_descriptor_buffer->resource.device_allocation);
      vkd3d_free_device_memory(device, &global_descriptor_buffer->sampler.device_allocation);
  }
@@ -69,6 +70,47 @@ index 25754b7..cdca336 100644
 +{
 +    struct d3d12_resource *resource = impl_from_ID3D12Resource(iface);
 +    return resource ? resource->vgpu_kmt : NULL;
++}
++
++/* vgpu: the other direction: open a texture that another device shares (a
++ * D3D11 texture of the DXVK beside us, or another D3D12 device's) from the
++ * KMT handle of its memory.  Windows has no place to keep the metadata
++ * OpenSharedHandle reads under Wine, so the WDDM driver that hosts this
++ * library passes the description it carries in its own allocation data.
++ * Exported from d3d12core. */
++HRESULT WINAPI vkd3d_vgpu_open_shared_texture(ID3D12Device *iface, const D3D12_RESOURCE_DESC *desc,
++        D3D12_RESOURCE_STATES initial_state, HANDLE kmt, ID3D12Resource **resource)
++{
++    struct d3d12_device *device = impl_from_ID3D12Device((d3d12_device_iface *)iface);
++    D3D12_HEAP_PROPERTIES heap_props;
++    struct d3d12_resource *object;
++    D3D12_RESOURCE_DESC1 desc1;
++    HRESULT hr;
++
++    if (!resource)
++        return E_POINTER;
++    *resource = NULL;
++
++    /* d3d12_resource_create_committed() tells a KMT handle from an NT handle by these bits */
++    if (!device || !desc || !((UINT_PTR)kmt & 0xc0000000))
++        return E_INVALIDARG;
++
++    d3d12_resource_promote_desc(desc, &desc1);
++
++    memset(&heap_props, 0, sizeof(heap_props));
++    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
++    heap_props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
++    heap_props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
++
++    if (FAILED(hr = d3d12_resource_create_committed(device, &desc1, &heap_props,
++            D3D12_HEAP_FLAG_SHARED, initial_state, NULL, 0, NULL, kmt, &object)))
++    {
++        WARN("Failed to open shared texture from KMT handle %p, hr %#x.\n", kmt, (int)hr);
++        return hr;
++    }
++
++    *resource = (ID3D12Resource *)&object->ID3D12Resource_iface;
++    return S_OK;
 +}
 +#endif
 diff --git a/libs/vkd3d/utils.c b/libs/vkd3d/utils.c

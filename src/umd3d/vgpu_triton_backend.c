@@ -21,6 +21,7 @@
 #include "npt_env.h"
 #include "virtio-gpu/virgl_hw.h"
 #include "vgpu_blt.h"
+#include "vgpu_share.h"
 #include "vgpu_wc_copy.h"
 #include <vulkan/vulkan.h>
 
@@ -342,12 +343,14 @@ vgpu_linear_layout(IUnknown *tex, uint64_t *pitch, uint64_t *offset)
 }
 
 /* A private D3DKMT device on our adapter, used to resolve a global share
- * handle to the KMD's res_id (RES_INFO). */
+ * handle to the KMD's res_id (RES_INFO) and to share a host resource with
+ * an opener. */
 static struct {
    INIT_ONCE once;
    D3DKMT_HANDLE adapter, device;
    PFND3DKMT_QUERYRESOURCEINFO queryResourceInfo;
    PFND3DKMT_OPENRESOURCE openResource;
+   PFND3DKMT_CREATEALLOCATION createAllocation;
    PFND3DKMT_DESTROYALLOCATION destroyAllocation;
    PFND3DKMT_ESCAPE escape;
 } vgpu_kmt = { INIT_ONCE_STATIC_INIT };
@@ -367,6 +370,7 @@ vgpu_kmt_init(PINIT_ONCE once, PVOID param, PVOID *ctx)
    PFND3DKMT_CLOSEADAPTER closeAdapter = (void *)GetProcAddress(gdi, "D3DKMTCloseAdapter");
    vgpu_kmt.queryResourceInfo = (void *)GetProcAddress(gdi, "D3DKMTQueryResourceInfo");
    vgpu_kmt.openResource = (void *)GetProcAddress(gdi, "D3DKMTOpenResource");
+   vgpu_kmt.createAllocation = (void *)GetProcAddress(gdi, "D3DKMTCreateAllocation");
    vgpu_kmt.destroyAllocation = (void *)GetProcAddress(gdi, "D3DKMTDestroyAllocation");
    vgpu_kmt.escape = (void *)GetProcAddress(gdi, "D3DKMTEscape");
    if (!enumAdapters2 || !queryAdapterInfo || !createDevice || !vgpu_kmt.queryResourceInfo ||
@@ -478,6 +482,137 @@ vgpu_kmt_res_info(D3DKMT_HANDLE global, uint32_t *res_id, uint64_t *size)
    D3DKMT_DESTROYALLOCATION d = { .hDevice = vgpu_kmt.device, .hResource = o.hResource };
    vgpu_kmt.destroyAllocation(&d);
    return ok;
+}
+
+/* A global share handle of our own for the host resource \p res_id, from an
+ * allocation of our own that adopts it.  The host resource lives as long as
+ * the shared texture's allocation the caller is opening it from. */
+static bool
+vgpu_kmt_share_host_resource(uint32_t res_id, uint64_t size, struct vgpu_opener_share *share)
+{
+   InitOnceExecuteOnce(&vgpu_kmt.once, vgpu_kmt_init, NULL, NULL);
+   if (!vgpu_kmt.device || !vgpu_kmt.createAllocation)
+      return false;
+
+   /* the lookup cookie lets the importer's RES_INFO resolve this allocation */
+   VIOGPU_CREATE_ALLOCATION_EXCHANGE_EX adoption;
+   memset(&adoption, 0, sizeof(adoption));
+   adoption.Base.Type = VIOGPU_RESOURCE_TYPE_IMPORT;
+   adoption.Base.OptionsImport.res_id = res_id;
+   adoption.Base.Size = size;
+   adoption.LookupCookie = vgpuMintAllocCookie();
+   VIOGPU_CREATE_RESOURCE_EXCHANGE resource_data;
+   memset(&resource_data, 0, sizeof(resource_data));
+   D3DDDI_ALLOCATIONINFO allocation;
+   memset(&allocation, 0, sizeof(allocation));
+   allocation.pPrivateDriverData = &adoption;
+   allocation.PrivateDriverDataSize = sizeof(adoption);
+   D3DKMT_CREATEALLOCATION create;
+   memset(&create, 0, sizeof(create));
+   create.hDevice = vgpu_kmt.device;
+   create.pPrivateDriverData = &resource_data;
+   create.PrivateDriverDataSize = sizeof(resource_data);
+   create.NumAllocations = 1;
+   create.pAllocationInfo = &allocation;
+   create.Flags.CreateResource = 1;
+   create.Flags.CreateShared = 1;
+   NTSTATUS st = vgpu_kmt.createAllocation(&create);
+   if (!NT_SUCCESS(st) || !create.hGlobalShare) {
+      TR_LOG("vgpu: sharing res_id=%u for an opener failed 0x%lx", res_id, st);
+      return false;
+   }
+   share->handle = (HANDLE)(uintptr_t)create.hGlobalShare;
+   share->adoption = create.hResource;
+   return true;
+}
+
+/* The shares this process holds of the shared textures it opened last.
+ *
+ * A process that composes another one's frames opens the same few textures
+ * again for every frame.  Holding its share of them spares each of those opens
+ * a kernel allocation and the host round trips behind it.  The price is that
+ * up to VGPU_HELD_SHARES textures outlive their last user in this process
+ * until later opens displace them. */
+#define VGPU_HELD_SHARES 8
+
+struct vgpu_held_share {
+   uint32_t res_id;   /* 0: free */
+   struct vgpu_opener_share share;
+   unsigned openers;  /* opens importing through it right now */
+   uint64_t last_open;
+};
+
+static struct {
+   SRWLOCK lock;
+   struct vgpu_held_share held[VGPU_HELD_SHARES];
+   uint64_t opens;
+} vgpu_held_shares = { .lock = SRWLOCK_INIT };
+
+static void
+vgpu_kmt_unshare_host_resource(struct vgpu_opener_share *share)
+{
+   D3DKMT_DESTROYALLOCATION d = { .hDevice = vgpu_kmt.device, .hResource = share->adoption };
+   vgpu_kmt.destroyAllocation(&d);
+}
+
+bool
+vgpu_opener_share_of(const struct triton_shared_texture_desc *desc, struct vgpu_opener_share *share)
+{
+   const uint32_t res_id = (uint32_t)desc->blob_id;
+   struct vgpu_held_share *displaced = NULL;
+   struct vgpu_opener_share given_back = { 0 };
+   bool ok = true;
+
+   AcquireSRWLockExclusive(&vgpu_held_shares.lock);
+   const uint64_t now = ++vgpu_held_shares.opens;
+   for (unsigned i = 0; i < VGPU_HELD_SHARES; i++) {
+      struct vgpu_held_share *held = &vgpu_held_shares.held[i];
+      if (held->res_id == res_id) {
+         held->openers++;
+         held->last_open = now;
+         *share = held->share;
+         share->held = held;
+         ReleaseSRWLockExclusive(&vgpu_held_shares.lock);
+         return true;
+      }
+      if (held->openers)
+         continue;
+      if (!displaced || !held->res_id || (displaced->res_id && held->last_open < displaced->last_open))
+         displaced = held;
+   }
+
+   share->held = NULL;
+   ok = vgpu_kmt_share_host_resource(res_id, desc->allocation_size, share);
+   if (ok && displaced) {
+      if (displaced->res_id)
+         given_back = displaced->share;
+      displaced->res_id = res_id;
+      displaced->share = *share;
+      displaced->openers = 1;
+      displaced->last_open = now;
+      share->held = displaced;
+   }
+   ReleaseSRWLockExclusive(&vgpu_held_shares.lock);
+
+   if (given_back.adoption)
+      vgpu_kmt_unshare_host_resource(&given_back);
+   return ok;
+}
+
+void
+vgpu_opener_share_drop(struct vgpu_opener_share *share)
+{
+   if (share->held) {
+      AcquireSRWLockExclusive(&vgpu_held_shares.lock);
+      share->held->openers--;
+      ReleaseSRWLockExclusive(&vgpu_held_shares.lock);
+   } else {
+      /* every held share was busy: this one was the opener's alone */
+      vgpu_kmt_unshare_host_resource(share);
+   }
+   share->handle = NULL;
+   share->adoption = 0;
+   share->held = NULL;
 }
 
 typedef HANDLE(WINAPI *PFN_VKD3D_RESOURCE_KMT_VGPU)(IUnknown *);
@@ -599,9 +734,16 @@ tritonSharedBridgeOpenRes(void *pDeviceWrapper, uint32_t res_id,
    d.MiscFlags = desc->misc_flags;
    d.TextureLayout = D3D11_TEXTURE_LAYOUT_UNDEFINED;
 
+   struct vgpu_opener_share share;
+   if (!vgpu_opener_share_of(desc, &share)) {
+      TR_LOG("vgpu: open res_id=%u: no share of the host resource", res_id);
+      interop->lpVtbl->Release(interop);
+      return NULL;
+   }
+
    ID3D11Texture2D *tex = NULL;
-   HRESULT hr = interop->lpVtbl->CreateTexture2DFromSharedHandle(
-      interop, &d, (HANDLE)(uintptr_t)desc->modifier, &tex);
+   HRESULT hr = interop->lpVtbl->CreateTexture2DFromSharedHandle(interop, &d, share.handle, &tex);
+   vgpu_opener_share_drop(&share);
    interop->lpVtbl->Release(interop);
    if (FAILED(hr) || !tex) {
       TR_LOG("vgpu: open res_id=%u share=0x%llx %ux%u fmt=%u failed 0x%08lx", res_id,

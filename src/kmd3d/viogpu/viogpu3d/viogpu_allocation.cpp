@@ -50,6 +50,7 @@ void VioGpuAllocation::InitCommon(VioGpuAdapter *adapter)
     m_deferReleaseItem = IoAllocateWorkItem(m_adapter->GetPhysicalDevice());
     m_deferReleaseCount = 0;
     m_deferReleaseQueued = 0;
+    m_AdoptionRecorded = FALSE;
     KeInitializeDpc(&m_deferReleaseDpc, VioGpuAllocation::DeferredReleaseDpc, this);
 }
 
@@ -113,6 +114,7 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_IMPOR
     // context and owns the id's lifetime.
     m_Id = options->res_id;
     m_IsImport = TRUE;
+    m_AdoptionRecorded = m_Id != 0 && m_adapter->HostResourceAdopt(m_Id);
     m_IsPrimary = FALSE;
     m_IsShared = FALSE;
 
@@ -149,6 +151,7 @@ VioGpuAllocation::VioGpuAllocation(VioGpuAdapter *adapter, VIOGPU_RESOURCE_SHARE
     const BOOL adopt = options->create_ctx_id == VIOGPU_SHARED_IMPORT_CTX;
     m_Id = adopt ? (UINT)options->blob_id : m_adapter->resourceIdr.GetId();
     m_IsImport = adopt;
+    m_AdoptionRecorded = adopt && m_Id != 0 && m_adapter->HostResourceAdopt(m_Id);
     m_IsPrimary = !!options->primary;
     m_IsShared = TRUE;
     m_SharedWidth = options->width;
@@ -508,13 +511,30 @@ VioGpuAllocation::~VioGpuAllocation(void)
         // resource that is still referenced and double-free the id; the owning
         // allocation's destructor performs the single destroy. m_DeviceAllocations
         // was already cleared above, detaching the id from this device's context.
-        DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s IMPORT res_id=%d: skip DestroyResource (not owner)\n", __FUNCTION__, m_Id));
+        // An owner destroyed before its adopters left the host resource to
+        // them: the last adopter performs that single destroy.
+        if (m_AdoptionRecorded && m_adapter->HostResourceRelinquish(m_Id))
+        {
+            DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s IMPORT res_id=%d: last adopter of an orphan, destroying\n", __FUNCTION__, m_Id));
+            m_adapter->ctrlQueue.DestroyResource(m_Id, NotifyResourceDestroyed, &m_adapter->resourceIdr);
+        }
+        else
+        {
+            DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s IMPORT res_id=%d: skip DestroyResource (not owner)\n", __FUNCTION__, m_Id));
+        }
     }
     else if (m_Id == 0)
     {
         // Residency-only blob: no res_id was minted and no host resource was
         // created, so RESOURCE_UNREF would be rejected INVALID_RESOURCE_ID
         // once per resource.
+    }
+    else if (m_adapter->HostResourceOrphan(m_Id))
+    {
+        // Adopters remain (a shared texture's allocation kept alive by an NT
+        // handle after its creator destroyed the texture): the resource
+        // lives until the last of them is destroyed.
+        DbgPrint(TRACE_LEVEL_VERBOSE, ("<--> %s res_id=%d: adopted, DestroyResource left to the last adopter\n", __FUNCTION__, m_Id));
     }
     else
     {
@@ -1992,7 +2012,7 @@ BOOLEAN VioGpuAllocation::CloseEntry(VioGpuDeviceAllocation *pDeviceAllocation)
         // drops (WDDM2 GetHandleData fallback).
         if (pEntry->value.m_hKmtAllocation != 0)
         {
-            m_adapter->KmtMapRemove(pEntry->value.m_hKmtAllocation, this);
+            m_adapter->KmtMapRemove(pEntry->value.GetDevice(), pEntry->value.m_hKmtAllocation, this);
             pEntry->value.m_hKmtAllocation = 0;
         }
         UnmapBlobLocked(pEntry->value.GetCtxId(), NULL, NULL);

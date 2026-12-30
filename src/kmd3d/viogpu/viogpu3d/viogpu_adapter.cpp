@@ -102,22 +102,23 @@ struct FENCE_REPORT_CONTEXT
     LIST_ENTRY Ready;
 };
 
-static void MFenceDeferWriteReadyLocked(VioGpuAdapter *a, LIST_ENTRY *done);
-static void PreemptAckLocked(VioGpuAdapter *a, FENCE_REPORT_CONTEXT *ctx);
+static void MFenceDeferWriteReadyLocked(VioGpuAdapter::NODE_FENCES *n, LIST_ENTRY *done);
+static void PreemptAckLocked(VioGpuAdapter::NODE_FENCES *n, FENCE_REPORT_CONTEXT *ctx);
 
 static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
 {
     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
     VioGpuAdapter *a = ctx->pAdapter;
+    VioGpuAdapter::NODE_FENCES *n = a->Node(ctx->Node);
     DXGKRNL_INTERFACE *dxgk = ctx->pDxgk;
 
-    const LONG last = a->m_LastCompletedFenceId;
+    const LONG last = n->LastCompleted;
     if ((LONG)(ctx->FenceId - (UINT)last) <= 0)
     {
         ctx->Raised = FALSE; // duplicate/regressing
         return TRUE;
     }
-    const LONG skipThrough = a->m_PreemptSkipThroughFenceId;
+    const LONG skipThrough = n->PreemptSkipThrough;
     if ((LONG)(ctx->FenceId - (UINT)skipThrough) <= 0)
     {
         ctx->Raised = FALSE; // dxgkrnl re-owned this packet at preempt ack
@@ -125,9 +126,9 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
     }
     // Completion-contiguity window: record this id and raise only the highest
     // contiguously-completed one.  Node fence ids are dense (dxgkrnl
-    // increments per submission), so byte i of m_Win marks
-    // (m_WinBase + 1 + i) complete.
-    UINT off = ctx->FenceId - a->m_WinBase;
+    // increments per submission), so byte i of Win marks
+    // (WinBase + 1 + i) complete.
+    UINT off = ctx->FenceId - n->WinBase;
     if ((LONG)off <= 0)
     {
         ctx->Raised = FALSE; // at/behind the window base: duplicate
@@ -138,15 +139,15 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
         // Window overflow (>256 in-flight submissions): degrade to the
         // pre-window watermark jump rather than wedge.  Loud -- a jump can
         // falsely complete a parked gate.
-        RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
-        a->m_WinBase = ctx->FenceId;
-        a->m_LastCompletedFenceId = (LONG)ctx->FenceId;
+        RtlZeroMemory(n->Win, sizeof(n->Win));
+        n->WinBase = ctx->FenceId;
+        n->LastCompleted = (LONG)ctx->FenceId;
     }
     else
     {
-        a->m_Win[off - 1] = 1;
+        n->Win[off - 1] = 1;
         UINT adv = 0;
-        while (adv < VioGpuAdapter::VIOGPU_FENCE_WINDOW && a->m_Win[adv])
+        while (adv < VioGpuAdapter::VIOGPU_FENCE_WINDOW && n->Win[adv])
         {
             adv++;
         }
@@ -155,25 +156,25 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
             ctx->Raised = FALSE; // recorded; an earlier id is still pending
             return TRUE;
         }
-        RtlMoveMemory(a->m_Win, a->m_Win + adv, VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv);
-        RtlZeroMemory(a->m_Win + (VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv), adv);
-        a->m_WinBase += adv;
-        if ((LONG)(a->m_WinBase - (UINT)a->m_LastCompletedFenceId) <= 0)
+        RtlMoveMemory(n->Win, n->Win + adv, VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv);
+        RtlZeroMemory(n->Win + (VioGpuAdapter::VIOGPU_FENCE_WINDOW - adv), adv);
+        n->WinBase += adv;
+        if ((LONG)(n->WinBase - (UINT)n->LastCompleted) <= 0)
         {
             ctx->Raised = FALSE;
             return TRUE;
         }
-        a->m_LastCompletedFenceId = (LONG)a->m_WinBase;
+        n->LastCompleted = (LONG)n->WinBase;
     }
 
     // Publish every fence value the new watermark covers BEFORE telling
     // dxgkrnl the packet completed: the DPC the interrupt queues can wake
     // a waiter that reads the fence memory immediately.
-    MFenceDeferWriteReadyLocked(a, &ctx->Ready);
+    MFenceDeferWriteReadyLocked(n, &ctx->Ready);
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
-    interrupt.DmaCompleted.SubmissionFenceId = (UINT)a->m_LastCompletedFenceId;
+    interrupt.DmaCompleted.SubmissionFenceId = (UINT)n->LastCompleted;
     interrupt.DmaCompleted.NodeOrdinal = ctx->Node;
     interrupt.DmaCompleted.EngineOrdinal = ctx->Engine;
     dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &interrupt);
@@ -182,10 +183,10 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
 
     // The last packet the commander started has now completed: everything
     // still queued is preemptible.
-    if (a->m_PreemptPending &&
-        (LONG)((UINT)a->m_LastCompletedFenceId - a->m_PreemptTargetFenceId) >= 0)
+    if (n->PreemptPending &&
+        (LONG)((UINT)n->LastCompleted - n->PreemptTarget) >= 0)
     {
-        PreemptAckLocked(a, ctx);
+        PreemptAckLocked(n, ctx);
     }
     return TRUE;
 }
@@ -197,33 +198,33 @@ static BOOLEAN ReportCompletedSyncRoutine(PVOID ctx_void)
 // contiguity window past everything submitted so the re-owned ids (which
 // never complete under their original numbers) cannot pin it, and squash
 // any stray original-id completion.
-static void PreemptAckLocked(VioGpuAdapter *a, FENCE_REPORT_CONTEXT *ctx)
+static void PreemptAckLocked(VioGpuAdapter::NODE_FENCES *n, FENCE_REPORT_CONTEXT *ctx)
 {
     DXGKRNL_INTERFACE *dxgk = ctx->pDxgk;
-    const UINT lastCompleted = (UINT)a->m_LastCompletedFenceId;
-    const UINT lastSubmitted = (UINT)a->m_LastSubmittedFenceId;
+    const UINT lastCompleted = (UINT)n->LastCompleted;
+    const UINT lastSubmitted = (UINT)n->LastSubmitted;
 
-    a->m_PreemptPending = FALSE;
-    a->m_PreemptSkipThroughFenceId = (LONG)lastSubmitted;
-    RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
-    if ((LONG)(lastSubmitted - a->m_WinBase) > 0)
+    n->PreemptPending = FALSE;
+    n->PreemptSkipThrough = (LONG)lastSubmitted;
+    RtlZeroMemory(n->Win, sizeof(n->Win));
+    if ((LONG)(lastSubmitted - n->WinBase) > 0)
     {
-        a->m_WinBase = lastSubmitted;
+        n->WinBase = lastSubmitted;
     }
-    if ((LONG)(a->m_WinBase - (UINT)a->m_LastCompletedFenceId) > 0)
+    if ((LONG)(n->WinBase - (UINT)n->LastCompleted) > 0)
     {
-        a->m_LastCompletedFenceId = (LONG)a->m_WinBase;
+        n->LastCompleted = (LONG)n->WinBase;
     }
     // Nothing above the target ever ran, so no deferred write is newer than
     // the watermark; this only publishes leftovers of the completed set.
-    MFenceDeferWriteReadyLocked(a, &ctx->Ready);
+    MFenceDeferWriteReadyLocked(n, &ctx->Ready);
 
     DXGKARGCB_NOTIFY_INTERRUPT_DATA interrupt = {};
     interrupt.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
-    interrupt.DmaPreempted.PreemptionFenceId = a->m_PreemptFenceId;
+    interrupt.DmaPreempted.PreemptionFenceId = n->PreemptFenceId;
     interrupt.DmaPreempted.LastCompletedFenceId = lastCompleted;
-    interrupt.DmaPreempted.NodeOrdinal = a->m_PreemptNode;
-    interrupt.DmaPreempted.EngineOrdinal = a->m_PreemptEngine;
+    interrupt.DmaPreempted.NodeOrdinal = n->Ordinal;
+    interrupt.DmaPreempted.EngineOrdinal = n->PreemptEngine;
     dxgk->DxgkCbNotifyInterrupt(dxgk->DeviceHandle, &interrupt);
     dxgk->DxgkCbQueueDpc(dxgk->DeviceHandle);
     ctx->PreemptAcked = TRUE;
@@ -234,17 +235,17 @@ static BOOLEAN ReportPreemptedSyncRoutine(PVOID ctx_void)
 {
     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
     VioGpuAdapter *a = ctx->pAdapter;
+    VioGpuAdapter::NODE_FENCES *n = a->Node(ctx->Node);
 
-    a->m_PreemptPending = TRUE;
-    a->m_PreemptFenceId = ctx->FenceId;
-    a->m_PreemptNode = ctx->Node;
-    a->m_PreemptEngine = ctx->Engine;
-    a->m_PreemptTargetFenceId = ctx->PreemptTarget;
+    n->PreemptPending = TRUE;
+    n->PreemptFenceId = ctx->FenceId;
+    n->PreemptEngine = ctx->Engine;
+    n->PreemptTarget = ctx->PreemptTarget;
 
-    if ((LONG)((UINT)a->m_LastCompletedFenceId - a->m_PreemptTargetFenceId) >= 0)
+    if ((LONG)((UINT)n->LastCompleted - n->PreemptTarget) >= 0)
     {
         // Nothing executing: ack now.
-        PreemptAckLocked(a, ctx);
+        PreemptAckLocked(n, ctx);
     }
     ctx->Raised = ctx->PreemptAcked;
     return TRUE;
@@ -254,22 +255,23 @@ static BOOLEAN ResetFenceStateSyncRoutine(PVOID ctx_void)
 {
     FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
     VioGpuAdapter *a = ctx->pAdapter;
+    VioGpuAdapter::NODE_FENCES *n = a->Node(ctx->Node);
 
     // Same shape as the preempt ack, minus the interrupt: after a reset
     // dxgkrnl owns every packet it submitted, so declare them all complete,
     // squash their in-flight original-id completions (the host can still
     // answer for work we can no longer match), and re-base the contiguity
     // window on the new watermark.
-    a->m_PreemptSkipThroughFenceId = a->m_LastSubmittedFenceId;
-    RtlZeroMemory(a->m_Win, sizeof(a->m_Win));
-    a->m_WinBase = (UINT)a->m_LastSubmittedFenceId;
-    a->m_LastCompletedFenceId = a->m_LastSubmittedFenceId;
+    n->PreemptSkipThrough = n->LastSubmitted;
+    RtlZeroMemory(n->Win, sizeof(n->Win));
+    n->WinBase = (UINT)n->LastSubmitted;
+    n->LastCompleted = n->LastSubmitted;
     // A preempt still pending is moot: dxgkrnl reset the engine instead of
     // waiting for the ack.  Nothing is dropped -- everything queued reads as
     // aborted-and-complete to dxgkrnl and executes as before.
-    if (a->m_PreemptPending)
+    if (n->PreemptPending)
     {
-        a->m_PreemptPending = FALSE;
+        n->PreemptPending = FALSE;
         ctx->PreemptAcked = TRUE;
         ctx->DropThrough = 0;
     }
@@ -277,21 +279,22 @@ static BOOLEAN ResetFenceStateSyncRoutine(PVOID ctx_void)
     // Deferred monitored-fence writes belong to packets dxgkrnl re-owns:
     // drop them without writing, exactly as the preempt path does.  The
     // caller completes their packets so the commander can drain.
-    while (!IsListEmpty(&a->m_MFenceDeferList))
+    while (!IsListEmpty(&n->MFenceDeferList))
     {
-        InsertTailList(&ctx->Dropped, RemoveHeadList(&a->m_MFenceDeferList));
+        InsertTailList(&ctx->Dropped, RemoveHeadList(&n->MFenceDeferList));
     }
 
-    ctx->FenceId = (UINT)a->m_LastCompletedFenceId;
+    ctx->FenceId = (UINT)n->LastCompleted;
     ctx->Raised = TRUE;
     return TRUE;
 }
 
-UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
+UINT VioGpuAdapter::ResetFenceState(UINT node)
 {
     FENCE_REPORT_CONTEXT ctx = {};
     ctx.pAdapter = this;
     ctx.pDxgk = &m_DxgkInterface;
+    ctx.Node = node;
     InitializeListHead(&ctx.Dropped);
     InitializeListHead(&ctx.Ready);
     BOOLEAN bRet;
@@ -301,7 +304,7 @@ UINT VioGpuAdapter::ResetFenceStateFromTimeout(void)
     {
         // Resume the held commander; DropThrough 0 discards nothing (id 0
         // is never a submission).
-        commander.PreemptRelease(0);
+        commander.PreemptRelease(node, 0);
     }
     while (!IsListEmpty(&ctx.Dropped))
     {
@@ -337,8 +340,8 @@ BOOLEAN VioGpuAdapter::ReportDmaCompleted(UINT fenceId, UINT node, UINT engine)
     {
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<---> %s preempt fence %u ACKED at completed=%u (re-owned through %u)\n",
-                  __FUNCTION__, m_PreemptFenceId, fenceId, ctx.DropThrough));
-        commander.PreemptRelease(ctx.DropThrough);
+                  __FUNCTION__, Node(node)->PreemptFenceId, fenceId, ctx.DropThrough));
+        commander.PreemptRelease(node, ctx.DropThrough);
     }
     return ctx.Raised;
 }
@@ -348,7 +351,7 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
     // Hold the commander first, so no further packet starts executing
     // after the target is read.
     UINT target = 0;
-    commander.PreemptHold(&target);
+    commander.PreemptHold(node, &target);
 
     FENCE_REPORT_CONTEXT ctx = {};
     ctx.pAdapter = this;
@@ -373,19 +376,25 @@ void VioGpuAdapter::ReportDmaPreempted(UINT preemptFenceId, UINT node, UINT engi
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<---> %s preempt fence %u ACKED immediately (idle; re-owned through %u)\n",
                   __FUNCTION__, preemptFenceId, ctx.DropThrough));
-        commander.PreemptRelease(ctx.DropThrough);
+        commander.PreemptRelease(node, ctx.DropThrough);
     }
     else
     {
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("<---> %s preempt fence %u PENDING until fence %u completes\n",
                   __FUNCTION__, preemptFenceId, target));
+        if (node == VIOGPU_NODE_GATE)
+        {
+            // What the gate node has started and not completed is a held
+            // gate, which may stay held for as long as its queue's work runs.
+            GatePreemptHandBack();
+        }
     }
 }
 
 void VioGpuAdapter::CompleteFenceWithoutWork(UINT fenceId, UINT node, UINT engine)
 {
-    InterlockedExchange(&m_LastSubmittedFenceId, (LONG)fenceId);
+    InterlockedExchange(&Node(node)->LastSubmitted, (LONG)fenceId);
     ReportDmaCompleted(fenceId, node, engine);
 }
 
@@ -453,14 +462,12 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     m_PendingWorks = 0;
     // Pool memory is NOT zeroed, and the vsync fence echo reports these
     // as completed ids from the first tick.
-    m_LastCompletedFenceId = 0;
-    m_PreemptSkipThroughFenceId = 0;
-    m_LastSubmittedFenceId = 0;
-    m_PreemptPending = FALSE;
-    m_PreemptFenceId = 0;
-    m_PreemptNode = 0;
-    m_PreemptEngine = 0;
-    m_PreemptTargetFenceId = 0;
+    RtlZeroMemory(m_Node, sizeof(m_Node));
+    for (UINT node = 0; node < VIOGPU_NODE_COUNT; node++)
+    {
+        m_Node[node].Ordinal = node;
+        InitializeListHead(&m_Node[node].MFenceDeferList);
+    }
     KeInitializeEvent(&m_ConfigUpdateEvent, SynchronizationEvent, FALSE);
     m_bStopWorkThread = FALSE;
     m_pWorkThread = NULL;
@@ -484,10 +491,10 @@ VioGpuAdapter::VioGpuAdapter(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     InitializeListHead(&m_PendingCreateList);
     InitializeListHead(&m_KmtMapList);
     InitializeListHead(&m_CookieMapList);
+    InitializeListHead(&m_AdoptedResourceList);
     KeInitializeSpinLock(&m_GateLock);
     InitializeListHead(&m_GateList);
     InitializeListHead(&m_PresentWaitList);
-    InitializeListHead(&m_MFenceDeferList);
     // Parked-gate deadline scan.  Started here and cancelled in the
     // destructor; an empty-list pass is a spinlock acquire + list-head check
     // every period, which is noise.
@@ -539,15 +546,18 @@ VioGpuAdapter::~VioGpuAdapter(void)
         w->Cb(w->Ctx, NULL, NULL);
         delete w;
     }
-    while (!IsListEmpty(&m_MFenceDeferList))
+    for (UINT node = 0; node < VIOGPU_NODE_COUNT; node++)
     {
-        MFENCE_DEFER *d = CONTAINING_RECORD(RemoveHeadList(&m_MFenceDeferList), MFENCE_DEFER, Entry);
-        // Teardown: no further completions are coming, so write now
-        // (waiters get their values) before the mappings go away.
-        *d->Kva = d->Value;
-        KeMemoryBarrier();
-        MFenceMapUnpin(d->Phys);
-        delete d;
+        while (!IsListEmpty(&m_Node[node].MFenceDeferList))
+        {
+            MFENCE_DEFER *d = CONTAINING_RECORD(RemoveHeadList(&m_Node[node].MFenceDeferList), MFENCE_DEFER, Entry);
+            // Teardown: no further completions are coming, so write now
+            // (waiters get their values) before the mappings go away.
+            *d->Kva = d->Value;
+            KeMemoryBarrier();
+            MFenceMapUnpin(d->Phys);
+            delete d;
+        }
     }
     MFenceMapRelease();
     m_Id = 0;
@@ -1102,7 +1112,8 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                 pDriverCaps->SchedulingCaps.MultiEngineAware = 1;
                 pDriverCaps->SchedulingCaps.PreemptionAware = 1;
 
-                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = 1;
+                // VIOGPU_NODE_WORK and VIOGPU_NODE_GATE (viogpu_adapter.h).
+                pDriverCaps->GpuEngineTopology.NbAsymetricProcessingNodes = VIOGPU_NODE_COUNT;
 
                 pDriverCaps->SupportSmoothRotation = FALSE;
                 // The cap means "implements DxgkDdiStopDeviceAndReleasePost-
@@ -1290,16 +1301,17 @@ NTSTATUS VioGpuAdapter::QueryAdapterInfo(_In_ CONST DXGKARG_QUERYADAPTERINFO *pQ
                     (DXGK_PHYSICALADAPTERCAPS *)pQueryAdapterInfo->pOutputData;
                 RtlZeroMemory(pCaps, pQueryAdapterInfo->OutputDataSize);
 
-                // Single physical adapter, single execution node; node 0 is
-                // also the paging node (matches GpuEngineTopology above).
+                // Single physical adapter with the work node and the gate
+                // node; the work node is also the paging node (matches
+                // GpuEngineTopology above).
                 // DxgkPhysicalAdapterHandle is dxgkrnl's OWN handle for this
                 // adapter -- MSDN: "Handle, which is passed to the kernel
                 // mode driver as DXGKRNL_INTERFACE::DeviceHandle in
                 // DxgkDdiStartDevice".  Anything else (a driver pointer, or
                 // NULL) crashes dxgkrnl where it dereferences the handle
                 // during node-name setup and VidMm adapter initialization.
-                pCaps->NumExecutionNodes = 1;
-                pCaps->PagingNodeIndex = 0;
+                pCaps->NumExecutionNodes = VIOGPU_NODE_COUNT;
+                pCaps->PagingNodeIndex = VIOGPU_NODE_WORK;
                 pCaps->DxgkPhysicalAdapterHandle = m_DxgkInterface.DeviceHandle;
                 pCaps->Flags.GpuMmuSupported = 1;
 
@@ -1590,7 +1602,8 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 // (GetHandleData returns NULL and KMT-map entries go stale),
                 // which resolves one process's RES_INFO onto a different
                 // allocation and adopts its res_id.
-                VioGpuAllocation *allocation = EscapeAllocationRef(pVioGpuEscape->ResourceInfo.LookupCookie,
+                VioGpuDevice *pResDevice = VioGpuDevice::FromHandle(pEscape->hDevice);
+                VioGpuAllocation *allocation = EscapeAllocationRef(pVioGpuEscape->ResourceInfo.LookupCookie, pResDevice,
                                                                    pVioGpuEscape->ResourceInfo.ResHandle);
                 if (allocation == NULL)
                 {
@@ -1606,7 +1619,6 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 // require the allocation to be open on the calling device --
                 // the same thing dxgkrnl checks for the DDIs that take a
                 // handle.
-                VioGpuDevice *pResDevice = VioGpuDevice::FromHandle(pEscape->hDevice);
                 if (!allocation->IsOpenOn(pResDevice))
                 {
                     DbgPrint(TRACE_LEVEL_ERROR,
@@ -1655,7 +1667,8 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 // Cookie-first resolution and the open-on-device check,
                 // exactly as RES_INFO: this escape tears down the caller's
                 // mapping of the blob's BAR window.
-                VioGpuAllocation *allocation = EscapeAllocationRef(pVioGpuEscape->ResRelease.LookupCookie,
+                VioGpuDevice *pRelDevice = VioGpuDevice::FromHandle(pEscape->hDevice);
+                VioGpuAllocation *allocation = EscapeAllocationRef(pVioGpuEscape->ResRelease.LookupCookie, pRelDevice,
                                                                    pVioGpuEscape->ResRelease.ResHandle);
                 if (allocation == NULL)
                 {
@@ -1663,7 +1676,6 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                                                  pVioGpuEscape->ResRelease.ResHandle));
                     return STATUS_INVALID_PARAMETER;
                 }
-                VioGpuDevice *pRelDevice = VioGpuDevice::FromHandle(pEscape->hDevice);
                 if (!allocation->IsOpenOn(pRelDevice))
                 {
                     DbgPrint(TRACE_LEVEL_ERROR,
@@ -1858,6 +1870,31 @@ NTSTATUS VioGpuAdapter::Escape(_In_ CONST DXGKARG_ESCAPE *pEscape)
                 }
                 return GateArm(pDevice, pVioGpuEscape->GateArm.RingIdx, &pVioGpuEscape->GateArm.Token);
             }
+        case VIOGPU_GATE_OPEN:
+        case VIOGPU_GATE_RELEASE:
+            {
+                size = pVioGpuEscape->Type == VIOGPU_GATE_OPEN ? sizeof(VIOGPU_GATE_OPEN_REQ)
+                                                              : sizeof(VIOGPU_GATE_RELEASE_REQ);
+                if (pVioGpuEscape->DataLength < size)
+                {
+                    DbgPrint(TRACE_LEVEL_ERROR,
+                             ("%s buffer too small %d, should be at least %d\n",
+                              __FUNCTION__, pVioGpuEscape->DataLength, size));
+                    return STATUS_INVALID_BUFFER_SIZE;
+                }
+                VioGpuDevice *pOpener = VioGpuDevice::FromHandle(pEscape->hDevice);
+                if (pOpener == NULL)
+                {
+                    DbgPrint(TRACE_LEVEL_ERROR, ("%s no hDevice supplied\n", __FUNCTION__));
+                    return STATUS_INVALID_PARAMETER;
+                }
+                if (pVioGpuEscape->Type == VIOGPU_GATE_OPEN)
+                {
+                    return GateOpen(pOpener, pVioGpuEscape->GateOpen.Queue, &pVioGpuEscape->GateOpen.Token);
+                }
+                return GateRelease(pOpener, pVioGpuEscape->GateRelease.Queue, pVioGpuEscape->GateRelease.UpToToken,
+                                   pVioGpuEscape->GateRelease.Outcome);
+            }
         case VIOGPU_PRESENT_GATE_HINT:
             {
                 return MarkThreadTokenPacketGate(PsGetCurrentThreadId()) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
@@ -1996,6 +2033,8 @@ NTSTATUS VioGpuAdapter::GateArm(VioGpuDevice *pDevice, ULONG ringIdx, ULONGLONG 
     return STATUS_SUCCESS;
 }
 
+static void GateCompleteFired(LIST_ENTRY *consumers, LIST_ENTRY *spent);
+
 void VioGpuAdapter::GateFenceCb(void *ctx, void *, void *)
 {
     GATE_TOKEN_CTX *g = (GATE_TOKEN_CTX *)ctx;
@@ -2004,9 +2043,11 @@ void VioGpuAdapter::GateFenceCb(void *ctx, void *, void *)
     LIST_ENTRY consumers;
     InitializeListHead(&consumers);
 
+    LIST_ENTRY spent;
+    InitializeListHead(&spent);
+
     KIRQL oldIrql;
     KeAcquireSpinLock(&pAdapter->m_GateLock, &oldIrql);
-    g->Fired = TRUE;
     if (g->Expired)
     {
         // The deadline already completed this token's parked consumers.  A
@@ -2017,37 +2058,260 @@ void VioGpuAdapter::GateFenceCb(void *ctx, void *, void *)
                  ("%s: LATE fire for expired gate token %llu (host slow, not dead)\n",
                   __FUNCTION__, g->Token));
     }
+    pAdapter->GateFireLocked(g, &consumers, &spent);
+    KeReleaseSpinLock(&pAdapter->m_GateLock, oldIrql);
+
+    GateCompleteFired(&consumers, &spent);
+}
+
+void VioGpuAdapter::GateForget(GATE_TOKEN_CTX *g)
+{
+    RemoveEntryList(&g->Entry);
+    if (g->pOpener != NULL)
+    {
+        InterlockedDecrement(&g->pOpener->m_OpenGates);
+    }
+}
+
+void VioGpuAdapter::GateFireLocked(GATE_TOKEN_CTX *g, LIST_ENTRY *consumers, LIST_ENTRY *spent)
+{
+    g->Fired = TRUE;
     while (!IsListEmpty(&g->Consumers))
     {
-        InsertTailList(&consumers, RemoveHeadList(&g->Consumers));
+        InsertTailList(consumers, RemoveHeadList(&g->Consumers));
     }
     // Free at fire once a consumer has been seen (the normal flow); a
     // resubmitted packet that arrives later treats the missing token as
     // fired.  A fired-unconsumed entry stays for the in-flight
     // VIOGPU_CMD_GATE to find.
-    BOOLEAN freeIt = g->Consumed;
-    if (freeIt)
+    if (g->Consumed)
     {
-        RemoveEntryList(&g->Entry);
+        GateForget(g);
+        InsertTailList(spent, &g->Entry);
     }
     else
     {
         g->FiredAt = KeQueryInterruptTime();
     }
-    KeReleaseSpinLock(&pAdapter->m_GateLock, oldIrql);
+}
 
-    while (!IsListEmpty(&consumers))
+// Outside m_GateLock: complete the packets fired gates held, free the tokens.
+static void GateCompleteFired(LIST_ENTRY *consumers, LIST_ENTRY *spent)
+{
+    while (!IsListEmpty(consumers))
     {
-        GATE_CONSUMER *c = CONTAINING_RECORD(RemoveHeadList(&consumers), GATE_CONSUMER, Entry);
+        VioGpuAdapter::GATE_CONSUMER *c =
+            CONTAINING_RECORD(RemoveHeadList(consumers), VioGpuAdapter::GATE_CONSUMER, Entry);
         // Completing the packet reports its id through the contiguity
         // window, advancing the watermark past the gate naturally.
         c->Cb(c->Ctx, NULL, NULL);
         delete c;
     }
-    if (freeIt)
+    while (!IsListEmpty(spent))
     {
-        delete g;
+        delete CONTAINING_RECORD(RemoveHeadList(spent), VioGpuAdapter::GATE_TOKEN_CTX, Entry);
     }
+}
+
+NTSTATUS VioGpuAdapter::GateOpen(VioGpuDevice *pOpener, ULONGLONG queue, ULONGLONG *outToken)
+{
+    *outToken = 0;
+    if (InterlockedIncrement(&pOpener->m_OpenGates) > VIOGPU_OPEN_GATES_MAX)
+    {
+        InterlockedDecrement(&pOpener->m_OpenGates);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    GATE_TOKEN_CTX *g = new (NonPagedPoolNx) GATE_TOKEN_CTX;
+    if (g == NULL)
+    {
+        InterlockedDecrement(&pOpener->m_OpenGates);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(g, sizeof(*g));
+    g->pAdapter = this;
+    g->pOpener = pOpener;
+    g->Queue = queue;
+    InitializeListHead(&g->Consumers);
+
+    // Minted under the lock: a queue's gates are listed in token order, which
+    // is what "release up to this token" relies on.
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_GateLock, &oldIrql);
+    g->Token = (ULONGLONG)InterlockedIncrement64(&m_GateTokenNext);
+    InsertTailList(&m_GateList, &g->Entry);
+    *outToken = g->Token;
+    KeReleaseSpinLock(&m_GateLock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS VioGpuAdapter::GateRelease(VioGpuDevice *pOpener, ULONGLONG queue, ULONGLONG upToToken, ULONG outcome)
+{
+    if (outcome != VIOGPU_GATE_WORK_DONE && outcome != VIOGPU_GATE_WORK_RUNNING &&
+        outcome != VIOGPU_GATE_DEVICE_REMOVED)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    LIST_ENTRY consumers;
+    InitializeListHead(&consumers);
+    LIST_ENTRY spent;
+    InitializeListHead(&spent);
+    const ULONGLONG now = KeQueryInterruptTime();
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_GateLock, &oldIrql);
+    for (LIST_ENTRY *e = m_GateList.Flink; e != &m_GateList;)
+    {
+        GATE_TOKEN_CTX *g = CONTAINING_RECORD(e, GATE_TOKEN_CTX, Entry);
+        e = e->Flink;
+        if (g->pOpener != pOpener || g->Queue != queue || g->Fired || g->Token > upToToken)
+        {
+            continue;
+        }
+        if (outcome == VIOGPU_GATE_WORK_RUNNING)
+        {
+            // The releaser is alive and the work still runs: the deadline
+            // counts from its last sign of life.
+            if (g->ParkTime != 0)
+            {
+                g->ParkTime = now;
+            }
+            continue;
+        }
+        GateFireLocked(g, &consumers, &spent);
+    }
+    KeReleaseSpinLock(&m_GateLock, oldIrql);
+
+    GateCompleteFired(&consumers, &spent);
+    return STATUS_SUCCESS;
+}
+
+void VioGpuAdapter::GateReleaseOpenedBy(VioGpuDevice *pOpener)
+{
+    LIST_ENTRY consumers;
+    InitializeListHead(&consumers);
+    LIST_ENTRY spent;
+    InitializeListHead(&spent);
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_GateLock, &oldIrql);
+    for (LIST_ENTRY *e = m_GateList.Flink; e != &m_GateList;)
+    {
+        GATE_TOKEN_CTX *g = CONTAINING_RECORD(e, GATE_TOKEN_CTX, Entry);
+        e = e->Flink;
+        if (g->pOpener != pOpener)
+        {
+            continue;
+        }
+        // Unlisted whether or not its packet was seen: a packet arriving
+        // later finds no token and completes at once, and nothing may keep
+        // naming the opener.
+        while (!IsListEmpty(&g->Consumers))
+        {
+            InsertTailList(&consumers, RemoveHeadList(&g->Consumers));
+        }
+        RemoveEntryList(&g->Entry);
+        InsertTailList(&spent, &g->Entry);
+    }
+    KeReleaseSpinLock(&m_GateLock, oldIrql);
+
+    GateCompleteFired(&consumers, &spent);
+}
+
+struct PREEMPT_PEEK_CONTEXT
+{
+    VioGpuAdapter::NODE_FENCES *pNode;
+    BOOLEAN Pending;
+    UINT Target;
+};
+
+static BOOLEAN PreemptPeekSyncRoutine(PVOID ctx_void)
+{
+    PREEMPT_PEEK_CONTEXT *peek = (PREEMPT_PEEK_CONTEXT *)ctx_void;
+    peek->Pending = peek->pNode->PreemptPending;
+    peek->Target = peek->pNode->PreemptTarget;
+    return TRUE;
+}
+
+// Ack the preempt that waits for the handed-back gate, if it still does.
+static BOOLEAN PreemptHandBackSyncRoutine(PVOID ctx_void)
+{
+    FENCE_REPORT_CONTEXT *ctx = (FENCE_REPORT_CONTEXT *)ctx_void;
+    VioGpuAdapter::NODE_FENCES *n = ctx->pAdapter->Node(ctx->Node);
+    if (n->PreemptPending && n->PreemptTarget == ctx->PreemptTarget)
+    {
+        PreemptAckLocked(n, ctx);
+    }
+    ctx->Raised = ctx->PreemptAcked;
+    return TRUE;
+}
+
+void VioGpuAdapter::GatePreemptHandBack(void)
+{
+    PREEMPT_PEEK_CONTEXT peek = {};
+    peek.pNode = Node(VIOGPU_NODE_GATE);
+    BOOLEAN bRet;
+    m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle, PreemptPeekSyncRoutine, &peek, 0, &bRet);
+    if (!peek.Pending)
+    {
+        return;
+    }
+
+    // The packet the preempt waits for, if a gate holds it.
+    GATE_CONSUMER *held = NULL;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_GateLock, &oldIrql);
+    for (LIST_ENTRY *e = m_GateList.Flink; e != &m_GateList && held == NULL; e = e->Flink)
+    {
+        GATE_TOKEN_CTX *g = CONTAINING_RECORD(e, GATE_TOKEN_CTX, Entry);
+        for (LIST_ENTRY *ce = g->Consumers.Flink; ce != &g->Consumers; ce = ce->Flink)
+        {
+            GATE_CONSUMER *c = CONTAINING_RECORD(ce, GATE_CONSUMER, Entry);
+            if (c->Node == VIOGPU_NODE_GATE && c->FenceId == peek.Target)
+            {
+                // The token stays armed: the resubmitted packet parks on it
+                // again, or finds it fired.
+                RemoveEntryList(&c->Entry);
+                if (IsListEmpty(&g->Consumers))
+                {
+                    g->ParkTime = 0;
+                }
+                held = c;
+                break;
+            }
+        }
+    }
+    KeReleaseSpinLock(&m_GateLock, oldIrql);
+    if (held == NULL)
+    {
+        // Not held (yet): GateConsume asks again once it has parked the packet.
+        return;
+    }
+
+    FENCE_REPORT_CONTEXT ctx = {};
+    ctx.pAdapter = this;
+    ctx.pDxgk = &m_DxgkInterface;
+    ctx.Node = VIOGPU_NODE_GATE;
+    ctx.PreemptTarget = peek.Target;
+    InitializeListHead(&ctx.Dropped);
+    InitializeListHead(&ctx.Ready);
+    m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle, PreemptHandBackSyncRoutine, &ctx, 0, &bRet);
+    while (!IsListEmpty(&ctx.Ready))
+    {
+        MFENCE_DEFER *d = CONTAINING_RECORD(RemoveHeadList(&ctx.Ready), MFENCE_DEFER, Entry);
+        MFenceMapUnpin(d->Phys);
+        delete d;
+    }
+    if (ctx.PreemptAcked)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR,
+                 ("<---> %s held gate fence %u handed back; preempt acked (re-owned through %u)\n",
+                  __FUNCTION__, peek.Target, ctx.DropThrough));
+        commander.PreemptRelease(VIOGPU_NODE_GATE, ctx.DropThrough);
+    }
+    // The ack moved the skip window past this id, so finishing the packet
+    // reports nothing: dxgkrnl resubmits it under a new id.
+    held->Cb(held->Ctx, NULL, NULL);
+    delete held;
 }
 
 // ---- packet-gated presents (see the block comment in viogpu_adapter.h) ----
@@ -2161,7 +2425,7 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
         // completes at once, which is right for a token that has fired.
         if (g->Fired && !g->Consumed && now - g->FiredAt >= VIOGPU_GATE_PARK_DEADLINE_100NS)
         {
-            RemoveEntryList(&g->Entry);
+            a->GateForget(g);
             InsertTailList(&reaped, &g->Entry);
             continue;
         }
@@ -2175,15 +2439,16 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
         }
         DbgPrint(TRACE_LEVEL_ERROR,
                  ("%s: gate token %llu parked %llu ms > deadline; completing its "
-                  "DMA EARLY (host worker dead or badly stalled)\n",
+                  "DMA EARLY (whoever fires it is dead or badly stalled)\n",
                   __FUNCTION__, g->Token, (now - g->ParkTime) / 10000ULL));
         while (!IsListEmpty(&g->Consumers))
         {
             InsertTailList(&expired, RemoveHeadList(&g->Consumers));
         }
-        // Entry stays listed: its GateFenceCb is still pending and frees it
-        // on a late fire (Consumed set).  If the fire never comes (dead
-        // worker), the entry is swept at adapter teardown.
+        // Entry stays listed: its fire is still pending and frees it when it
+        // comes late (Consumed set).  If it never comes, a gate opened by
+        // user mode goes with its opener and a host-fired one at adapter
+        // teardown.
         g->Consumed = TRUE;
         g->Expired = TRUE;
         g->ParkTime = 0;
@@ -2233,7 +2498,8 @@ VOID VioGpuAdapter::GateExpiryDpcRoutine(_In_ struct _KDPC *Dpc,
     }
 }
 
-void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId)
+void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void *), void *ctx, UINT fenceId,
+                                UINT node)
 {
     GATE_CONSUMER *c = new (NonPagedPoolNx) GATE_CONSUMER;
     BOOLEAN immediate = (c == NULL);
@@ -2242,6 +2508,7 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
         c->Cb = cb;
         c->Ctx = ctx;
         c->FenceId = fenceId;
+        c->Node = node;
     }
 
     KIRQL oldIrql;
@@ -2266,7 +2533,7 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
         // fired-unconsumed entry is ours to free now.
         if (g != NULL)
         {
-            RemoveEntryList(&g->Entry);
+            GateForget(g);
             gToDelete = g;
         }
         immediate = TRUE;
@@ -2312,6 +2579,12 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
                       __FUNCTION__, token, fenceId));
         }
     }
+    else if (node == VIOGPU_NODE_GATE)
+    {
+        // A preempt may have been waiting for this packet since before it
+        // was held.
+        GatePreemptHandBack();
+    }
 }
 
 // ---- gate-hold sync routines (interrupt-lock domain) -----------------------
@@ -2322,9 +2595,9 @@ void VioGpuAdapter::GateConsume(ULONGLONG token, void (*cb)(void *, void *, void
 // incomplete id, so every earlier node submission (gates included) has
 // truly completed by then -- which is exactly when dxgkrnl learns this
 // packet completed, the moment the contract requires the value.
-static BOOLEAN MFenceDeferReadyLocked(VioGpuAdapter *a, UINT fenceId)
+static BOOLEAN MFenceDeferReadyLocked(VioGpuAdapter::NODE_FENCES *n, UINT fenceId)
 {
-    return (LONG)((UINT)a->m_LastCompletedFenceId - fenceId) >= 0;
+    return (LONG)((UINT)n->LastCompleted - fenceId) >= 0;
 }
 
 // Publish every MFENCE_DEFER value the current watermark covers.  Runs
@@ -2332,13 +2605,13 @@ static BOOLEAN MFenceDeferReadyLocked(VioGpuAdapter *a, UINT fenceId)
 // through KVAs pinned at build time -- no lock, no mapping call, no
 // allocation.  Written entries move to `done` for the caller to unpin
 // and free outside the lock.
-static void MFenceDeferWriteReadyLocked(VioGpuAdapter *a, LIST_ENTRY *done)
+static void MFenceDeferWriteReadyLocked(VioGpuAdapter::NODE_FENCES *n, LIST_ENTRY *done)
 {
-    for (LIST_ENTRY *e = a->m_MFenceDeferList.Flink; e != &a->m_MFenceDeferList;)
+    for (LIST_ENTRY *e = n->MFenceDeferList.Flink; e != &n->MFenceDeferList;)
     {
         VioGpuAdapter::MFENCE_DEFER *d = CONTAINING_RECORD(e, VioGpuAdapter::MFENCE_DEFER, Entry);
         e = e->Flink;
-        if (MFenceDeferReadyLocked(a, d->FenceId))
+        if (MFenceDeferReadyLocked(n, d->FenceId))
         {
             *d->Kva = d->Value;
             KeMemoryBarrier();
@@ -2637,7 +2910,7 @@ void VioGpuAdapter::MFenceMapUnpin(ULONGLONG phys)
 
 struct MFENCE_INSERT_CONTEXT
 {
-    VioGpuAdapter *pAdapter;
+    VioGpuAdapter::NODE_FENCES *pNode;
     VioGpuAdapter::MFENCE_DEFER *pDefer;
     BOOLEAN Inserted;
 };
@@ -2645,8 +2918,8 @@ struct MFENCE_INSERT_CONTEXT
 static BOOLEAN MFenceDeferInsertRoutine(PVOID ctx_void)
 {
     MFENCE_INSERT_CONTEXT *ctx = (MFENCE_INSERT_CONTEXT *)ctx_void;
-    VioGpuAdapter *a = ctx->pAdapter;
-    if (MFenceDeferReadyLocked(a, ctx->pDefer->FenceId))
+    VioGpuAdapter::NODE_FENCES *n = ctx->pNode;
+    if (MFenceDeferReadyLocked(n, ctx->pDefer->FenceId))
     {
         // Already covered (preempt skip-through ran the watermark past
         // this id): no later completion is guaranteed to pop the entry,
@@ -2654,12 +2927,12 @@ static BOOLEAN MFenceDeferInsertRoutine(PVOID ctx_void)
         ctx->Inserted = FALSE;
         return TRUE;
     }
-    InsertTailList(&a->m_MFenceDeferList, &ctx->pDefer->Entry);
+    InsertTailList(&n->MFenceDeferList, &ctx->pDefer->Entry);
     ctx->Inserted = TRUE;
     return TRUE;
 }
 
-void VioGpuAdapter::MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONGLONG phys, UINT64 value)
+void VioGpuAdapter::MFenceDeferOrWrite(UINT fenceId, UINT node, volatile UINT64 *kva, ULONGLONG phys, UINT64 value)
 {
     MFENCE_DEFER *d = new (NonPagedPoolNx) MFENCE_DEFER;
     if (d == NULL)
@@ -2676,7 +2949,7 @@ void VioGpuAdapter::MFenceDeferOrWrite(UINT fenceId, volatile UINT64 *kva, ULONG
     d->Value = value;
 
     MFENCE_INSERT_CONTEXT sctx = {};
-    sctx.pAdapter = this;
+    sctx.pNode = Node(node);
     sctx.pDefer = d;
     BOOLEAN bRet;
     m_DxgkInterface.DxgkCbSynchronizeExecution(m_DxgkInterface.DeviceHandle,
@@ -4221,16 +4494,30 @@ static VioGpuAdapter::ALLOC_MAP_ENTRY *AllocMapFind(LIST_ENTRY *head, ULONGLONG 
     return NULL;
 }
 
+static VioGpuAdapter::ALLOC_MAP_ENTRY *KmtMapFind(LIST_ENTRY *head, VioGpuDevice *openedOn, D3DKMT_HANDLE handle)
+{
+    for (LIST_ENTRY *e = head->Flink; e != head; e = e->Flink)
+    {
+        VioGpuAdapter::ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, VioGpuAdapter::ALLOC_MAP_ENTRY, entry);
+        if (n->key == handle && n->openedOn == openedOn)
+        {
+            return n;
+        }
+    }
+    return NULL;
+}
+
 // Move every node matching the predicate onto `reap` for the caller to free
-// outside the lock.
+// outside the lock.  openedOn NULL matches every device.
 static VOID AllocMapUnlink(LIST_ENTRY *head, LIST_ENTRY *reap, ULONGLONG key, BOOLEAN byKey,
-                           VioGpuAllocation *allocation)
+                           VioGpuAllocation *allocation, VioGpuDevice *openedOn = NULL)
 {
     for (LIST_ENTRY *e = head->Flink; e != head;)
     {
         LIST_ENTRY *next = e->Flink;
         VioGpuAdapter::ALLOC_MAP_ENTRY *n = CONTAINING_RECORD(e, VioGpuAdapter::ALLOC_MAP_ENTRY, entry);
-        if ((byKey ? n->key == key : TRUE) && (allocation == NULL || n->allocation == allocation))
+        if ((byKey ? n->key == key : TRUE) && (allocation == NULL || n->allocation == allocation) &&
+            (openedOn == NULL || n->openedOn == openedOn))
         {
             RemoveEntryList(e);
             InsertTailList(reap, e);
@@ -4247,7 +4534,7 @@ static VOID AllocMapReap(LIST_ENTRY *reap)
     }
 }
 
-VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
+VOID VioGpuAdapter::KmtMapInsert(VioGpuDevice *openedOn, D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
 {
     ALLOC_MAP_ENTRY *node = (ALLOC_MAP_ENTRY *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(*node), VIOGPUTAG);
     if (node == NULL)
@@ -4256,6 +4543,7 @@ VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocat
         return;
     }
     node->key = handle;
+    node->openedOn = openedOn;
     node->allocation = allocation;
     LIST_ENTRY reap;
     InitializeListHead(&reap);
@@ -4263,24 +4551,27 @@ VOID VioGpuAdapter::KmtMapInsert(D3DKMT_HANDLE handle, VioGpuAllocation *allocat
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
     // dxgkrnl reuses handle values as soon as they are destroyed, while our
     // entry for the old allocation can outlive it (deferred teardown,
-    // create/destroy retry storms).  Any existing entry with this value is
-    // therefore stale: left in place, lookups resolve the dead binding and
-    // handle-keyed removal deletes the live one instead.
-    AllocMapUnlink(&m_KmtMapList, &reap, handle, TRUE, NULL);
+    // create/destroy retry storms).  Any existing entry with this value on
+    // this device is therefore stale: left in place, lookups resolve the dead
+    // binding and handle-keyed removal deletes the live one instead.  The
+    // same value on another device is another process's live binding and
+    // stays: displacing it made that process's RES_INFO fail in the middle of
+    // opening a shared texture.
+    AllocMapUnlink(&m_KmtMapList, &reap, handle, TRUE, NULL, openedOn);
     InsertTailList(&m_KmtMapList, &node->entry);
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     AllocMapReap(&reap);
 }
 
-VOID VioGpuAdapter::KmtMapRemove(D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
+VOID VioGpuAdapter::KmtMapRemove(VioGpuDevice *openedOn, D3DKMT_HANDLE handle, VioGpuAllocation *allocation)
 {
-    // Match on both fields: a bare handle match can hit a newer allocation's
-    // binding after dxgkrnl reissued the handle value.
+    // Match on all three: a bare handle match can hit a newer allocation's
+    // binding after dxgkrnl reissued the handle value, or another device's.
     LIST_ENTRY reap;
     InitializeListHead(&reap);
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    AllocMapUnlink(&m_KmtMapList, &reap, handle, TRUE, allocation);
+    AllocMapUnlink(&m_KmtMapList, &reap, handle, TRUE, allocation, openedOn);
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     AllocMapReap(&reap);
 }
@@ -4296,11 +4587,11 @@ VOID VioGpuAdapter::KmtMapRemoveByAllocation(VioGpuAllocation *allocation)
     AllocMapReap(&reap);
 }
 
-VioGpuAllocation *VioGpuAdapter::KmtMapLookup(D3DKMT_HANDLE handle)
+VioGpuAllocation *VioGpuAdapter::KmtMapLookup(VioGpuDevice *openedOn, D3DKMT_HANDLE handle)
 {
     KIRQL irql;
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    ALLOC_MAP_ENTRY *n = AllocMapFind(&m_KmtMapList, handle);
+    ALLOC_MAP_ENTRY *n = KmtMapFind(&m_KmtMapList, openedOn, handle);
     VioGpuAllocation *found = n ? n->allocation : NULL;
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     return found;
@@ -4341,6 +4632,89 @@ VioGpuAllocation *VioGpuAdapter::CookieMapLookup(ULONGLONG cookie)
     VioGpuAllocation *found = n ? n->allocation : NULL;
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
     return found;
+}
+
+static VioGpuAdapter::ADOPTED_RESOURCE *AdoptedResourceFind(LIST_ENTRY *head, UINT resId)
+{
+    for (LIST_ENTRY *e = head->Flink; e != head; e = e->Flink)
+    {
+        VioGpuAdapter::ADOPTED_RESOURCE *n = CONTAINING_RECORD(e, VioGpuAdapter::ADOPTED_RESOURCE, entry);
+        if (n->resId == resId)
+        {
+            return n;
+        }
+    }
+    return NULL;
+}
+
+BOOLEAN VioGpuAdapter::HostResourceAdopt(UINT resId)
+{
+    ADOPTED_RESOURCE *fresh = (ADOPTED_RESOURCE *)ExAllocatePoolZero(NonPagedPoolNx, sizeof(*fresh), VIOGPUTAG);
+    BOOLEAN recorded = TRUE;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    ADOPTED_RESOURCE *known = AdoptedResourceFind(&m_AdoptedResourceList, resId);
+    if (known != NULL)
+    {
+        known->adopters++;
+    }
+    else if (fresh != NULL)
+    {
+        fresh->resId = resId;
+        fresh->adopters = 1;
+        InsertTailList(&m_AdoptedResourceList, &fresh->entry);
+        fresh = NULL;
+    }
+    else
+    {
+        recorded = FALSE;
+    }
+    KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    if (fresh != NULL)
+    {
+        ExFreePoolWithTag(fresh, VIOGPUTAG);
+    }
+    if (!recorded)
+    {
+        DbgPrint(TRACE_LEVEL_ERROR, ("%s OOM: res_id=%d dies with its owner\n", __FUNCTION__, resId));
+    }
+    return recorded;
+}
+
+BOOLEAN VioGpuAdapter::HostResourceOrphan(UINT resId)
+{
+    BOOLEAN adopted = FALSE;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    ADOPTED_RESOURCE *known = AdoptedResourceFind(&m_AdoptedResourceList, resId);
+    if (known != NULL)
+    {
+        known->orphaned = TRUE;
+        adopted = TRUE;
+    }
+    KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    return adopted;
+}
+
+BOOLEAN VioGpuAdapter::HostResourceRelinquish(UINT resId)
+{
+    BOOLEAN lastOfOrphan = FALSE;
+    ADOPTED_RESOURCE *spent = NULL;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+    ADOPTED_RESOURCE *known = AdoptedResourceFind(&m_AdoptedResourceList, resId);
+    if (known != NULL && --known->adopters == 0)
+    {
+        lastOfOrphan = known->orphaned;
+        RemoveEntryList(&known->entry);
+        spent = known;
+    }
+    KeReleaseSpinLock(&m_PendingCreateLock, irql);
+    if (spent != NULL)
+    {
+        ExFreePoolWithTag(spent, VIOGPUTAG);
+    }
+    return lastOfOrphan;
 }
 
 ULONGLONG VioGpuAdapter::ShmemAlloc(SIZE_T size)
@@ -4442,7 +4816,7 @@ VioGpuAllocation *VioGpuAdapter::AllocationByResIdRef(UINT resId)
     return found;
 }
 
-VioGpuAllocation *VioGpuAdapter::AllocationFromHandle(D3DKMT_HANDLE handle)
+VioGpuAllocation *VioGpuAdapter::AllocationFromHandle(VioGpuDevice *openedOn, D3DKMT_HANDLE handle)
 {
     DXGKARGCB_GETHANDLEDATA getHandleData;
     getHandleData.hObject = handle;
@@ -4455,7 +4829,7 @@ VioGpuAllocation *VioGpuAdapter::AllocationFromHandle(D3DKMT_HANDLE handle)
         // WDDM2: GetHandleData returns NULL for allocation handles (1.3
         // resolves the identical flow).  Fall back to the bindings learned
         // at DxgkDdiOpenAllocation.
-        allocation = KmtMapLookup(handle);
+        allocation = KmtMapLookup(openedOn, handle);
         if (allocation == NULL)
         {
             // Routine under WDDM2: VidMm-internal allocations (DMA pool
@@ -4470,7 +4844,7 @@ VioGpuAllocation *VioGpuAdapter::AllocationFromHandle(D3DKMT_HANDLE handle)
     return allocation;
 }
 
-VioGpuAllocation *VioGpuAdapter::EscapeAllocationRef(ULONGLONG cookie, D3DKMT_HANDLE handle)
+VioGpuAllocation *VioGpuAdapter::EscapeAllocationRef(ULONGLONG cookie, VioGpuDevice *openedOn, D3DKMT_HANDLE handle)
 {
     VioGpuAllocation *found = NULL;
     KIRQL irql;
@@ -4500,13 +4874,48 @@ VioGpuAllocation *VioGpuAdapter::EscapeAllocationRef(ULONGLONG cookie, D3DKMT_HA
     }
 
     KeAcquireSpinLock(&m_PendingCreateLock, &irql);
-    ALLOC_MAP_ENTRY *n = AllocMapFind(&m_KmtMapList, handle);
+    ALLOC_MAP_ENTRY *n = KmtMapFind(&m_KmtMapList, openedOn, handle);
     if (n != NULL && n->allocation != NULL && n->allocation->TryAddRef())
     {
         found = n->allocation;
     }
     KeReleaseSpinLock(&m_PendingCreateLock, irql);
-    return found;
+    if (found != NULL)
+    {
+        return found;
+    }
+
+    // The handle was bound by another device of the caller's process (one
+    // process, one handle table): take the binding whose allocation is open
+    // on the calling device too, and never one that is not.
+    for (ULONG skip = 0;; skip++)
+    {
+        VioGpuAllocation *candidate = NULL;
+        ULONG seen = 0;
+        KeAcquireSpinLock(&m_PendingCreateLock, &irql);
+        for (LIST_ENTRY *e = m_KmtMapList.Flink; e != &m_KmtMapList; e = e->Flink)
+        {
+            ALLOC_MAP_ENTRY *other = CONTAINING_RECORD(e, ALLOC_MAP_ENTRY, entry);
+            if (other->key == handle && other->allocation != NULL && seen++ == skip)
+            {
+                candidate = other->allocation->TryAddRef() ? other->allocation : NULL;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&m_PendingCreateLock, irql);
+        if (seen <= skip)
+        {
+            return NULL;
+        }
+        if (candidate != NULL)
+        {
+            if (candidate->IsOpenOn(openedOn))
+            {
+                return candidate;
+            }
+            candidate->Release();
+        }
+    }
 }
 
 VioGpuResource *VioGpuAdapter::ResourceFromHandle(D3DKMT_HANDLE handle)

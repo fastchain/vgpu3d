@@ -73,7 +73,7 @@ Vulkan → vulkan-1 ────────────────┘     → 
 - Host-side: `build/run_tests.sh` (ABI struct-layout test, clang) and `tests/abi32/check.sh` (32- vs 64-bit DWARF
   layout of `wddm_hw.h`).
 - Guest test programs (`src/umd/*`): `build/build_tests.sh` → `out/tests64/` (64- and 32-bit), plus `gltest` from
-  `build_gl.sh`. The whole regression suite is `tools/windows/suite.ps1` (27 tests, a PASS/FAIL table, screenshots
+  `build_gl.sh`. The whole regression suite is `tools/windows/suite.ps1` (43 tests, a PASS/FAIL table, screenshots
   of the windowed tests): copy the exes to `C:\vgpu\suite` and run it with `tools/vgpu-job.sh` (below).
   `d3d9test` checks the composed screen inside its window, so it catches frames that render but never reach DWM.
 
@@ -128,7 +128,8 @@ Vulkan → vulkan-1 ────────────────┘     → 
 - Known issues to keep in mind:
   - DX9 comes from Windows' D3D9On12 on our D3D12; OpenCL is clvk (64-bit, `build/build_clvk.sh`, two-stage
     LLVM build) registered as OpenCLDriverName (never install the MS Compatibility Pack: Dozen <-> our D3D12
-    deadlocks Vulkan). DX12 is vkd3d-proton with a CPU-waited queue gate.
+    deadlocks Vulkan). DX12 is vkd3d-proton; ExecuteCommandLists returns at once and a per-queue gate keeper orders fences and presents
+    behind the work (docs/STATUS.md, "D3D12 queue gates released by user mode").
   - `VgpuBootGuard` (VioGpu3D service key) holds the driver's start time until 45 s of uptime. If it is still
     set at the next boot and Windows recorded no clean shutdown after it, DriverEntry refuses to load (Code 37,
     0xC0000001, guard = 2); install.ps1 resets it.

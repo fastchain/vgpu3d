@@ -266,7 +266,7 @@ void VioGpuCommand::Run()
         UINT64 value = m_MFenceValue;
         m_MFenceKva = NULL;
         m_MFencePhys = 0;
-        m_pAdapter->MFenceDeferOrWrite(m_FenceId, kva, phys, value);
+        m_pAdapter->MFenceDeferOrWrite(m_FenceId, m_NodeOrdinal, kva, phys, value);
     }
 
     while (m_pCommand < m_pEnd)
@@ -414,7 +414,7 @@ void VioGpuCommand::Run()
                     ULONGLONG token;
                     RtlCopyMemory(&token, cmdBody, sizeof(token));
                     AddPending();
-                    m_pAdapter->GateConsume(token, VioGpuCommand::QueueRunningCb, this, m_FenceId);
+                    m_pAdapter->GateConsume(token, VioGpuCommand::QueueRunningCb, this, m_FenceId, Node());
                     return;
                 }
 
@@ -690,7 +690,7 @@ end:
     // (NullRendering, empty bodies) have no DPC callback and retire here.
     NotifyCompletion();
 
-    m_pCommander->CommandFinished();
+    m_pCommander->CommandFinished(Node());
 
     delete this;
 }
@@ -797,7 +797,7 @@ void VioGpuCommand::NotifyCompletion()
     // raise atomically under the interrupt lock, which is what makes them
     // mutually exclusive with the preempt ack.
     BOOLEAN vgRaised = m_pAdapter->ReportDmaCompleted(m_FenceId, m_NodeOrdinal, m_EngineOrdinal);
-    VGT("DONE f=%u node=%u raised=%d wm=%d", m_FenceId, m_NodeOrdinal, vgRaised, m_pAdapter->m_LastCompletedFenceId);
+    VGT("DONE f=%u node=%u raised=%d wm=%d", m_FenceId, m_NodeOrdinal, vgRaised, m_pAdapter->Node(m_NodeOrdinal)->LastCompleted);
     if (!vgRaised)
     {
         DbgPrint(TRACE_LEVEL_WARNING,
@@ -858,15 +858,11 @@ VioGpuCommander::VioGpuCommander(VioGpuAdapter *pAdapter)
     InitializeListHead(&m_RunningQueue);
     KeInitializeSpinLock(&m_Lock);
 
-    m_running = 0;
+    RtlZeroMemory(m_Node, sizeof(m_Node));
     KeInitializeSpinLock(&m_StampLock);
     InitializeListHead(&m_StampList);
     m_StampCounter = 0;
     m_StampSecret = 0;
-    m_PreemptHold = FALSE;
-    m_LastDequeuedFenceId = 0;
-    m_DropActive = FALSE;
-    m_DropThroughFenceId = 0;
 }
 
 NTSTATUS VioGpuCommander::Start()
@@ -987,25 +983,34 @@ void VioGpuCommander::ThreadWorkRoutine(void)
             break;
         }
 
-        while (m_running < VIOGPU_MAX_RUNNING)
+        for (;;)
         {
+            // The oldest queued packet of a node that is free to start one.
             VioGpuCommand *command = NULL;
             BOOLEAN drop = FALSE;
             KIRQL oldIrql;
             LockQueue(&oldIrql);
-            if (!m_PreemptHold && !IsListEmpty(&m_SubmittedQueue))
+            for (LIST_ENTRY *e = m_SubmittedQueue.Flink; e != &m_SubmittedQueue; e = e->Flink)
             {
-                command = CONTAINING_RECORD(RemoveHeadList(&m_SubmittedQueue), VioGpuCommand, list_entry);
-                if (m_DropActive && (LONG)(command->FenceId() - m_DropThroughFenceId) <= 0)
+                VioGpuCommand *queued = CONTAINING_RECORD(e, VioGpuCommand, list_entry);
+                NODE_QUEUE *node = &m_Node[queued->Node()];
+                if (node->PreemptHold || node->Running >= VIOGPU_MAX_RUNNING)
+                {
+                    continue;
+                }
+                RemoveEntryList(e);
+                command = queued;
+                if (node->DropActive && (LONG)(command->FenceId() - node->DropThroughFenceId) <= 0)
                 {
                     drop = TRUE;
                 }
                 else
                 {
                     // Every id dxgkrnl re-owned is behind this one now.
-                    m_DropActive = FALSE;
-                    m_LastDequeuedFenceId = command->FenceId();
+                    node->DropActive = FALSE;
+                    node->LastDequeuedFenceId = command->FenceId();
                 }
+                break;
             }
             UnlockQueue(oldIrql);
             if (command == NULL)
@@ -1017,8 +1022,8 @@ void VioGpuCommander::ThreadWorkRoutine(void)
                 command->Discard();
                 continue;
             }
+            m_Node[command->Node()].Running++;
             QueueRunning(command);
-            m_running++;
         }
 
         DbgPrint(TRACE_LEVEL_VERBOSE, ("%s Running command\n", __FUNCTION__));
@@ -1038,12 +1043,12 @@ void VioGpuCommander::ThreadWorkRoutine(void)
 
 PAGED_CODE_SEG_BEGIN
 
-void VioGpuCommander::CommandFinished()
+void VioGpuCommander::CommandFinished(UINT node)
 {
     PAGED_CODE();
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<---> %s", __FUNCTION__));
 
-    m_running--;
+    m_Node[node].Running--;
     KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
 }
 
@@ -1055,23 +1060,25 @@ PAGED_CODE_SEG_END
 /* Both entered at DISPATCH_LEVEL, so neither may be pageable:
  * PreemptHold from DxgkDdiPreemptCommand (documented DISPATCH_LEVEL),
  * PreemptRelease from ReportDmaCompleted inside the response DPC. */
-void VioGpuCommander::PreemptHold(UINT *lastDequeued)
+void VioGpuCommander::PreemptHold(UINT node, UINT *lastDequeued)
 {
+    NODE_QUEUE *held = &m_Node[node < VIOGPU_NODE_COUNT ? node : VIOGPU_NODE_WORK];
     KIRQL oldIrql;
     LockQueue(&oldIrql);
-    m_PreemptHold = TRUE;
-    *lastDequeued = m_LastDequeuedFenceId;
+    held->PreemptHold = TRUE;
+    *lastDequeued = held->LastDequeuedFenceId;
     UnlockQueue(oldIrql);
 }
 
-void VioGpuCommander::PreemptRelease(UINT dropThrough)
+void VioGpuCommander::PreemptRelease(UINT node, UINT dropThrough)
 {
+    NODE_QUEUE *released = &m_Node[node < VIOGPU_NODE_COUNT ? node : VIOGPU_NODE_WORK];
     KIRQL oldIrql;
     LockQueue(&oldIrql);
-    m_PreemptHold = FALSE;
+    released->PreemptHold = FALSE;
     // 0 is never a submission id: it means "resume, drop nothing".
-    m_DropActive = dropThrough != 0;
-    m_DropThroughFenceId = dropThrough;
+    released->DropActive = dropThrough != 0;
+    released->DropThroughFenceId = dropThrough;
     UnlockQueue(oldIrql);
     KeSetEvent(&m_QueueEvent, IO_NO_INCREMENT, FALSE);
 }
@@ -1189,7 +1196,8 @@ NTSTATUS VioGpuCommander::SubmitCommand(const DXGKARG_SUBMITCOMMAND *pSubmitComm
     }
 
     cmd->PrepareSubmit(pSubmitCommand);
-    InterlockedExchange(&m_pAdapter->m_LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
+    InterlockedExchange(&m_pAdapter->Node(pSubmitCommand->NodeOrdinal)->LastSubmitted,
+                        pSubmitCommand->SubmissionFenceId);
     QueueSubmitted(cmd);
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));
@@ -1239,7 +1247,8 @@ NTSTATUS VioGpuCommander::SubmitCommandVirtual(const DXGKARG_SUBMITCOMMANDVIRTUA
 
     cmd->PrepareSubmitVirtual(pSubmitCommand);
     VGT("SUBV f=%u node=%u ctx=%p priv=%u", pSubmitCommand->SubmissionFenceId, pSubmitCommand->NodeOrdinal, pSubmitCommand->hContext, pSubmitCommand->DmaBufferPrivateDataSize);
-    InterlockedExchange(&m_pAdapter->m_LastSubmittedFenceId, pSubmitCommand->SubmissionFenceId);
+    InterlockedExchange(&m_pAdapter->Node(pSubmitCommand->NodeOrdinal)->LastSubmitted,
+                        pSubmitCommand->SubmissionFenceId);
     QueueSubmitted(cmd);
 
     DbgPrint(TRACE_LEVEL_VERBOSE, ("<--- %s\n", __FUNCTION__));

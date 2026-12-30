@@ -12,12 +12,21 @@ function Shot($name) {
   [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
   $bmp.Save("$shots\$name.png"); $bmp.Dispose()
 }
+# Windows turns the display off after 5 idle minutes and a job is not input: with it off DWM stops composing, the
+# windowed tests read stale pixels and present at half the rate.  The suite runs longer than that, so every test
+# starts with the display woken.
+Add-Type 'using System; using System.Runtime.InteropServices; public class VgpuWake {
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, int dx, int dy, uint d, UIntPtr e); }'
+function Wake-Display {
+  [VgpuWake]::mouse_event(1, 5, 5, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200; [VgpuWake]::mouse_event(1, -5, -5, 0, [UIntPtr]::Zero)
+}
 $results = @()
 # Run one test: stdout/stderr to a file, kill after $Timeout s, optional screenshot after $ShotAfter s.
 # -Info: a comparison run, reported but not counted.
 function T($name, $exe, $arguments = @(), $Timeout = 120, $ShotAfter = 0, $Match = '\[(PASS|FAIL)\]|RESULT|passed|FAIL|PASS',
            [switch]$Info) {
   $out = "$Dir\$name.out"; $err = "$Dir\$name.err"
+  Wake-Display
   $p = if ($arguments.Count) { Start-Process $exe -ArgumentList $arguments -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err }
        else { Start-Process $exe -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err }
   $null = $p.Handle  # cache the handle, or ExitCode stays empty
@@ -64,6 +73,30 @@ T sharetest_32-32 "$Dir\sharetest_i686.exe"
 $env:SHARETEST_CHILD = "$Dir\sharetest_x86_64.exe"; T sharetest_32-64 "$Dir\sharetest_i686.exe"
 $env:SHARETEST_CHILD = "$Dir\sharetest_i686.exe"; T sharetest_64-32 "$Dir\sharetest_x86_64.exe"
 Remove-Item Env:SHARETEST_CHILD
+# a D3D11 texture shared by NT handle and opened on D3D12: same-process and cross-process, then mixed bitness
+T share12test_64 "$Dir\share12test_x86_64.exe"
+T share12test_32 "$Dir\share12test_i686.exe"
+$env:SHARE12TEST_CONSUMER = "$Dir\share12test_x86_64.exe"; T share12test_32-64 "$Dir\share12test_i686.exe" @('cross')
+$env:SHARE12TEST_CONSUMER = "$Dir\share12test_i686.exe"; T share12test_64-32 "$Dir\share12test_x86_64.exe" @('cross')
+Remove-Item Env:SHARE12TEST_CONSUMER
+# a shared texture opened after its creator released it (only the NT handle keeps it): D3D11 and D3D12 openers
+T sharelifetest_64 "$Dir\sharelifetest_x86_64.exe"
+T sharelifetest_32 "$Dir\sharelifetest_i686.exe"
+$env:SHARELIFETEST_OPENER = "$Dir\sharelifetest_x86_64.exe"; T sharelifetest_32-64 "$Dir\sharelifetest_i686.exe" @('other-process')
+$env:SHARELIFETEST_OPENER = "$Dir\sharelifetest_i686.exe"; T sharelifetest_64-32 "$Dir\sharelifetest_x86_64.exe" @('other-process')
+Remove-Item Env:SHARELIFETEST_OPENER
+# a shared texture opened 24000 times by another process while its creator creates and releases textures
+T sharebusytest_64 "$Dir\sharebusytest_x86_64.exe"
+T sharebusytest_32 "$Dir\sharebusytest_i686.exe"
+$env:SHAREBUSYTEST_OPENER = "$Dir\sharebusytest_x86_64.exe"; T sharebusytest_32-64 "$Dir\sharebusytest_i686.exe"
+$env:SHAREBUSYTEST_OPENER = "$Dir\sharebusytest_i686.exe"; T sharebusytest_64-32 "$Dir\sharebusytest_x86_64.exe"
+Remove-Item Env:SHAREBUSYTEST_OPENER
+# D3D12 ExecuteCommandLists returns before the work is done and fences follow the work: one queue, two queues, presenting
+T submittest_64 "$Dir\submittest_x86_64.exe"
+T submittest_32 "$Dir\submittest_i686.exe"
+# a swap chain that is presented and resized over and over gives its old back buffers' memory back: D3D12 flip, D3D11 flip and blt
+T resizetest_64 "$Dir\resizetest_x86_64.exe" -Timeout 180
+T resizetest_32 "$Dir\resizetest_i686.exe" -Timeout 180
 # long D3D9On12 present run: handle count and reserved address space must stay flat
 T d3d9leak_x86_64 "$Dir\d3d9test_x86_64.exe" @("$LeakSeconds") -Timeout ($LeakSeconds + 60) -Match '\[(PASS|FAIL|INFO)\]'
 T d3d9leak_i686 "$Dir\d3d9test_i686.exe" @("$LeakSeconds") -Timeout ($LeakSeconds + 60) -Match '\[(PASS|FAIL|INFO)\]'

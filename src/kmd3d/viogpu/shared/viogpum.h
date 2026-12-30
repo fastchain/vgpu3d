@@ -160,6 +160,38 @@ typedef struct _VIOGPU_ADAPTERINFO
 // wait for that frame.  No payload.
 #define VIOGPU_PRESENT_GATE_HINT     0x402
 
+// vgpu: gates released by user mode.
+//
+// A UMD whose D3D12 device runs in its own process has no host side that
+// could fire a gate token, but it knows when a queue's work is done: its
+// drain fence says so.  VIOGPU_GATE_OPEN mints a token nothing on the host
+// fires; a VIOGPU_CMD_GATE{Token} packet holds its completion, and with it
+// the runtime's fence signals queued behind it, until the UMD releases the
+// token with VIOGPU_GATE_RELEASE.  ExecuteCommandLists then returns at once,
+// as on a native driver, and the fences stay GPU-true.
+//
+// Such a queue's kernel context must live on VIOGPU_NODE_GATE.  dxgkrnl
+// accepts a node's completions only in order, so a held gate on the node the
+// work travels on would hold back the completions of that work, which is
+// what the gate waits for.
+//
+// Tokens are minted in increasing order and belong to the device that
+// opened them: destroying the device releases them.  Queue is an opaque key
+// of the opener that tells the gates of its queues apart.  A KMD without
+// these escapes has one node and fails them; a UMD asks with a
+// VIOGPU_GATE_RELEASE that names no gate (Queue 0, VIOGPU_GATE_WORK_RUNNING).
+#define VIOGPU_GATE_OPEN             0x403
+// Releases every gate of Queue whose token is at or below UpToToken
+// (VIOGPU_GATE_WORK_DONE, VIOGPU_GATE_DEVICE_REMOVED), or tells the KMD that
+// the work behind them is still running (VIOGPU_GATE_WORK_RUNNING).  A held
+// gate that hears nothing for the KMD's parked-gate deadline completes early:
+// a dead releaser must not hold a packet into dxgkrnl's timeout.
+#define VIOGPU_GATE_RELEASE          0x404
+
+#define VIOGPU_NODE_WORK 0 // everything but the gates of user-released queues
+#define VIOGPU_NODE_GATE 1 // VIOGPU_CMD_GATE packets (and presents) of D3D12 queue contexts
+#define VIOGPU_NODE_COUNT 2
+
 // vgpu: VIOGPU_FB_PRESENT copies a finished frame (B8G8R8A8/X8, CPU memory of
 // the calling process) into the KMD's 2D framebuffer resource and scans that
 // out with a classic SET_SCANOUT.  Used while dma-buf (blob) scanout of the
@@ -334,6 +366,27 @@ typedef struct _VIOGPU_GATE_ARM_REQ
 #pragma pack()
 
 #pragma pack(1)
+typedef struct _VIOGPU_GATE_OPEN_REQ
+{
+    ULONGLONG Queue;  // the opener's key for the queue this gate belongs to
+    ULONGLONG Token;  // out: gate token for the matching VIOGPU_CMD_GATE
+} VIOGPU_GATE_OPEN_REQ;
+#pragma pack()
+
+#define VIOGPU_GATE_WORK_DONE      0
+#define VIOGPU_GATE_WORK_RUNNING   1
+#define VIOGPU_GATE_DEVICE_REMOVED 2
+
+#pragma pack(1)
+typedef struct _VIOGPU_GATE_RELEASE_REQ
+{
+    ULONGLONG Queue;
+    ULONGLONG UpToToken;
+    ULONG Outcome;    // VIOGPU_GATE_WORK_DONE / _RUNNING / VIOGPU_GATE_DEVICE_REMOVED
+} VIOGPU_GATE_RELEASE_REQ;
+#pragma pack()
+
+#pragma pack(1)
 #pragma pack(1)
 typedef struct _VIOGPU_FB_PRESENT_REQ
 {
@@ -386,6 +439,8 @@ typedef struct _VIOGPU_ESCAPE
         VIOGPU_PRESENT_FENCE_REQ PresentFence;
 
         VIOGPU_GATE_ARM_REQ GateArm;
+        VIOGPU_GATE_OPEN_REQ GateOpen;
+        VIOGPU_GATE_RELEASE_REQ GateRelease;
 
         VIOGPU_FB_PRESENT_REQ FbPresent;
 

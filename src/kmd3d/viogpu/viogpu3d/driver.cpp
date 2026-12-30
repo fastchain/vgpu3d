@@ -602,7 +602,7 @@ VioGpu3DDdiGetNodeMetadata(_In_ CONST HANDLE hAdapter,
 
     // WDDMv2 packs the physical adapter index into the high word.
     NodeOrdinal = DXGKNODEMETADATA_GETNODEORDINAL(NodeOrdinal);
-    if (NodeOrdinal >= 1)
+    if (NodeOrdinal >= VIOGPU_NODE_COUNT)
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1893,7 +1893,7 @@ VioGpu3DDdiQueryCurrentFence(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_QUERYCU
 
     VioGpuAdapter *pAdapter = VioGpuAdapter::FromHandle(hAdapter);
     VIOGPU_ASSERT_CHK(pAdapter != NULL);
-    pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->m_LastCompletedFenceId, 0);
+    pCurrentFence->CurrentFence = InterlockedOr(&pAdapter->Node(pCurrentFence->NodeOrdinal)->LastCompleted, 0);
 
     return STATUS_SUCCESS;
 };
@@ -1911,10 +1911,10 @@ VioGpu3DDdiResetEngine(_In_ CONST HANDLE hAdapter, _Inout_ DXGKARG_RESETENGINE *
     }
 
     // LastAbortedFenceId is [out] and must be written or the scheduler reads
-    // an uninitialised id.  There is one node here, so an engine reset is the
-    // adapter-wide fence sync-up: everything submitted is declared
-    // aborted/complete and the node is ready for new packets.
-    UINT syncedTo = pAdapter->ResetFenceStateFromTimeout();
+    // an uninitialised id.  An engine reset is the node's fence sync-up:
+    // everything submitted to it is declared aborted/complete and the node is
+    // ready for new packets.
+    UINT syncedTo = pAdapter->ResetFenceState(pResetEngine->NodeOrdinal);
     pResetEngine->LastAbortedFenceId = syncedTo;
 
     DbgPrint(TRACE_LEVEL_ERROR,
@@ -1963,9 +1963,12 @@ VioGpu3DDdiCollectDbgInfo(_In_ CONST HANDLE hAdapter, _In_ CONST DXGKARG_COLLECT
         VioGpuAdapter *adapter = VioGpuAdapter::FromHandle(hAdapter);
         if (adapter)
         {
-            DbgPrint(TRACE_LEVEL_ERROR,
-                     ("<---> %s fence submitted=%d completed=%d\n", __FUNCTION__,
-                      adapter->m_LastSubmittedFenceId, adapter->m_LastCompletedFenceId));
+            for (UINT node = 0; node < VIOGPU_NODE_COUNT; node++)
+            {
+                DbgPrint(TRACE_LEVEL_ERROR,
+                         ("<---> %s node %u fence submitted=%d completed=%d\n", __FUNCTION__, node,
+                          adapter->Node(node)->LastSubmitted, adapter->Node(node)->LastCompleted));
+            }
         }
     }
 
@@ -1980,19 +1983,22 @@ VioGpu3DDdiResetFromTimeout(_In_ CONST HANDLE hAdapter)
 
     if (adapter)
     {
-        DbgPrint(TRACE_LEVEL_ERROR,
-                 ("<---> %s fence submitted=%d completed=%d\n", __FUNCTION__,
-                  adapter->m_LastSubmittedFenceId, adapter->m_LastCompletedFenceId));
-
-        // Sync the fence bookkeeping up to the last submission.  Without this
-        // the watermark stays stuck below it after the timeout -- dxgkrnl's
-        // post-reset accounting never balances and the node cannot restart.
-        // In-flight commands are left to drain naturally (their now-stale
-        // completions are squashed by the skip window the sync-up sets);
-        // tearing them down here would race the host responses that still
-        // reference them.
-        UINT syncedTo = adapter->ResetFenceStateFromTimeout();
-        DbgPrint(TRACE_LEVEL_ERROR, ("<---> %s fence state synced to %u\n", __FUNCTION__, syncedTo));
+        // Sync the fence bookkeeping of every node up to its last submission.
+        // Without this the watermark stays stuck below it after the timeout
+        // -- dxgkrnl's post-reset accounting never balances and the node
+        // cannot restart.  In-flight commands are left to drain naturally
+        // (their now-stale completions are squashed by the skip window the
+        // sync-up sets); tearing them down here would race the host responses
+        // that still reference them.
+        for (UINT node = 0; node < VIOGPU_NODE_COUNT; node++)
+        {
+            const LONG submitted = adapter->Node(node)->LastSubmitted;
+            const LONG completed = adapter->Node(node)->LastCompleted;
+            UINT syncedTo = adapter->ResetFenceState(node);
+            DbgPrint(TRACE_LEVEL_ERROR,
+                     ("<---> %s node %u fence submitted=%d completed=%d, synced to %u\n", __FUNCTION__, node,
+                      submitted, completed, syncedTo));
+        }
     }
 
     return STATUS_SUCCESS;

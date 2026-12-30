@@ -1010,3 +1010,86 @@ Benchmark scripts: tools/fusion-bench/bench.sh load|check|orbit (MCP tunnelled o
 - Not tested with this build: the Intel code paths (no Intel host here), 3DMark, Fusion. PassMark 11.1 3D timed
   out with a black screen and no result on this VM, on 1.0.26340.12530 as well, so it says nothing about the
   build; the PassMark 12 Space Battle fix was verified only on the Arc host.
+
+### D3D12 queue gates released by user mode: ExecuteCommandLists returns at once (2026-12-29)
+- Before: `ExecuteCommandLists` waited on the CPU for the batch (the `VGPU_DXVK_INPROC` branch of
+  `triton12QueueGate`), because vkd3d-proton runs in the application's process and nothing on the host retires a
+  gate token for it. `submittest`: the call took 41.07 ms of a 41.35 ms round.
+- Now: each D3D12 queue has a *gate keeper* thread (`tritonQueue12.c`). `ExecuteCommandLists` opens a gate in the
+  KMD (`VIOGPU_GATE_OPEN`), submits the gate packet that holds the runtime's fence signals and presents, notes the
+  gate in the queue's ledger and returns. The keeper waits for the queue's drain fence and releases the gates in
+  order (`VIOGPU_GATE_RELEASE`, all finished gates in one call), and tells the KMD every 400 ms that the work is
+  still running; without that the KMD completes a held gate after its 1.2 s deadline.
+- Why the 2026-11-08 attempt stalled (133 -> 17 fps) and this does not: the KMD had one scheduling node and ran
+  one packet at a time, so a held gate also held Venus's packets and the completions Venus waits for. The KMD now
+  has two nodes, `VIOGPU_NODE_WORK` and `VIOGPU_NODE_GATE`, each with its own run slot, fence window and
+  preemption state; D3D12 queue contexts are created on the gate node.
+- Windows takes the node count from `DXGKQAITYPE_PHYSICALADAPTERCAPS` (`NumExecutionNodes`), not from
+  `GpuEngineTopology` alone: with only the latter set, `CreateContextVirtual` on node 1 fails with
+  STATUS_INVALID_PARAMETER and `CreateCommandQueue` returns DXGI_ERROR_DEVICE_REMOVED.
+- What still waits: a batch that carries a blt present whose frame the CPU copies (`vgpuBlt12Finish`) waits for
+  that batch, and the flip path of `t12Present` waits for the drain value as before (no presenter reaches it
+  while the KMD claims no DirectFlip). `VGPU_D3D12_CPU_GATE=1` brings the old wait back for comparison; a KMD
+  without the escapes gets it automatically.
+- Measured on build 1.0.26363.18297 against 1.0.26363.15537 the same day (2085x1350 desktop, display awake, no
+  driver environment variables). `qbench` is a scratch D3D12 queue load, not in the repo; three runs each:
+
+  | load | 15537 | 18297 |
+  |---|---|---|
+  | frames of 5 submissions + fence wait, fps | 200.4 / 236.3 / 237.3 | 1075.8 / 1050.2 / 1090.2 |
+  | frames of 17 submissions + fence wait, fps | 72.7 / 77.3 / 82.3 | 424.5 / 494.0 / 681.4 |
+  | submissions without waiting, per second | 1601 / 1611 / 1594 | 7283 / 13201 / 13614 |
+  | heavy submissions (GPU bound), per second | 56.8 / 56.8 / 57.2 | 55.6 / 56.1 / 55.8 |
+  | `d3d9test` 20 s (D3D9On12 blt presents), fps | 73.5 / 73.6 / 73.5 | 73.6 / 73.7 / 73.5 |
+
+  GravityMark, 3DMark and PassMark are not installed on the VM this was built on and were not run.
+- `submittest` (now in the suite, 64- and 32-bit; 37 tests): the call takes 0.12 ms of a 40 ms round; fences are
+  reached after the work on one queue, on two queues at once, and on a queue that is busy while another presents.
+  With `VGPU_D3D12_CPU_GATE=1` it fails as intended (39.85 of 39.90 ms). Suite 36 of 37 (`vkcompute32` is not
+  built). `build/run_tests.sh` and `tests/abi32/check.sh` pass.
+- Stalled keeper (a test build that slept the keeper for 5 s under load): no TDR, no bugcheck, no system event;
+  the KMD's deadline completed the held gates and the queue went on.
+- A wgpu application whose swap-chain reconfigure failed with "Failed to wait for GPU to come idle": 12 of 12
+  idle starts of 130 s now pass (15537: several of them died in the first 20 s). Continuous resizing still fails
+  after 10 to 20 s, as before. wgpu reports that error when another thread's submission lands while
+  `Surface::configure` waits for the queue; the blocking call was one way into that window, the time the
+  reconfigure waits for the fence of the last submission is another, and that one is the GPU's.
+- Not verified: device removal while gates are open, a new UMD on a KMD without the escapes, the named
+  benchmarks, more than two queues under load.
+
+### Resized swap chains: memory given back, handle bindings per device; what is left is the application's (2026-12-29)
+- Defect 1, Triton (D3D11 and D3D12): destroying a resource never deallocated its kernel resource object or an
+  opener's open of it, so every `ResizeBuffers` left a set of back buffers committed (about 50 MB per size at
+  1736x1034) until the process ended, and the machine ran out of commit. `tritonDestroyResource` and
+  `t12DestroyHeapAndResource` now deallocate by resource for the creator and the opener.
+- Defect 2, KMD: the map from D3DKMT allocation handles to allocations was keyed on the handle value alone. Handle
+  values are per process, so another process's open displaced DWM's binding, DWM's `OpenResource` then failed
+  (`RES_INFO failed hr=0x8876086a`) and DWM stopped with 0xc00001ad; an ordinary application got 0x8007000e from
+  `OpenSharedResource`. A binding now belongs to the device it was opened on (`KmtMapInsert/Lookup/Remove(openedOn,
+  handle)`).
+- Tests, both in the suite (43 tests): `resizetest` (D3D12 flip, D3D11 flip and D3D11 blt swap chains presented
+  and resized 120 times; memory must come back) and `sharebusytest` (a second process opens and releases a shared
+  texture 24000 times while the creator creates and releases others; 64, 32 and mixed bitness).
+  Before defect 1's fix: D3D12 flip +1679 MB, D3D11 flip +1675 MB, 32-bit `ResizeBuffers` failing after 95 rounds.
+  Before defect 2's fix: DWM died in 3 of 3 `resizetest` loops, `sharebusytest` (6000 opens) failed 1 of 3.
+  After both: `resizetest` 50 of 50 under one DWM, `sharebusytest` 8 of 8, suite 42 of 43 twice (`vkcompute32` is
+  not built). The suite now wakes the display before every test: it runs longer than Windows' 5 idle minutes.
+- Windows, not the driver, keeps the back buffers of a flip swap chain that is resized but never presented until
+  the swap chain goes (their ownership passes to System). Microsoft's WARP adapter shows the same: +1572 MB per 120
+  resizes there, +1599 MB here; swap chains that present settle on both.
+- The wgpu application that fails with "Failed to wait for GPU to come idle before reconfiguring the Surface"
+  while its window is resized: 1 of 4 acceptance runs (60 s of resizing at 8 Hz, 2 idle minutes) passes on the
+  build from this tree; none of the runs has a DWM or crash event. The trace of a failing run: the render thread
+  signals its fence for two submissions of one frame 0.08 ms apart; the thread that reconfigures the second
+  surface starts waiting for the first of them in between, is woken 0.88 ms later and finds the second
+  unfinished. wgpu-core 30 reports exactly that (`Device::configure_surface`: "It can only be non-empty if another
+  thread is submitting at the same time") and holds no lock across the wait, so the interleaving is the
+  application's. A scratch test with the same two threads finds the second submission unfinished when the first's
+  waiter wakes in 98% of pairs here and in 97% on WARP. Not changed in the driver.
+- Seen in the same traces and not explained: under the application's resizing some fences of small submissions
+  complete 20 to 230 ms late (p99 113 ms in the failing run, 18 ms in a surviving one) while no kernel DDI call
+  takes longer than 5 ms, which points at the host. A scratch reproduction (a second swap chain resized at 8 Hz
+  beside a queue of tiny submissions) showed it in 2 of 4 runs only. It widens the application's window but is
+  not what the failing trace hit.
+- Not verified: the application on a hardware D3D12 driver, `sharebusytest` at 24000 opens on the unfixed KMD,
+  where the late fences spend their time on the host, the named benchmarks.
